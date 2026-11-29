@@ -338,26 +338,24 @@ class ScreenCaptureService : Service() {
         }
         lastCandidateSeenAt = now
 
-        // Save on the first clear read of each new tag. Requiring three OCR
-        // frames before saving could miss a card if it is closed quickly.
-        // This set prevents repeated frames of the same tag creating duplicates.
-        if (isNewCandidate) {
+        Log.d(TAG, "Candidate $tag seen $candidateCount time(s)")
+        if (candidateCount < 3) {
+            sendStatus("Possible player tag: $tag (${candidateCount}/3 confirmations). Keep the profile open.")
+        }
+        if (candidateCount >= 3) {
+            // Only save after the same tag has been read in three frames.
+            // This avoids saving fading/transition cards and the set ensures
+            // that each unique tag is saved only once during this scan session.
             val shouldSave = synchronized(gallerySavedTags) {
                 gallerySavedTags.add(tag)
             }
             if (shouldSave) {
                 val saved = saveCaptureToGallery(profileFrame, "player_${tag}")
                 if (saved) {
-                    sendStatus("Player card captured: $tag. Waiting for confirmation before checking the masterlist...")
+                    sendStatus("Clear player card captured: $tag. Checking the masterlist...")
                 }
             }
-        }
 
-        Log.d(TAG, "Candidate $tag seen $candidateCount time(s)")
-        if (candidateCount < 3) {
-            sendStatus("Possible player tag: $tag (${candidateCount}/3 confirmations). Keep the profile open.")
-        }
-        if (candidateCount >= 3) {
             if (tag != lastReportedTag) {
                 lastReportedTag = tag
                 Log.i(TAG, "Stable player tag detected: $tag")
