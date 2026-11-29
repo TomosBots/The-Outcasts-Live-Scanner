@@ -326,7 +326,9 @@ class ScreenCaptureService : Service() {
     @Synchronized
     private fun recordCandidate(tag: String, playerName: String?, profileFrame: Bitmap) {
         val now = SystemClock.elapsedRealtime()
-        if (candidateTag != tag || now - lastCandidateSeenAt > 2500L) {
+        val isNewCandidate = candidateTag != tag || now - lastCandidateSeenAt > 2500L
+
+        if (isNewCandidate) {
             candidateTag = tag
             candidateName = playerName
             candidateCount = 1
@@ -336,21 +338,26 @@ class ScreenCaptureService : Service() {
         }
         lastCandidateSeenAt = now
 
+        // Save on the first clear read of each new tag. Requiring three OCR
+        // frames before saving could miss a card if it is closed quickly.
+        // This set prevents repeated frames of the same tag creating duplicates.
+        if (isNewCandidate) {
+            val shouldSave = synchronized(gallerySavedTags) {
+                gallerySavedTags.add(tag)
+            }
+            if (shouldSave) {
+                val saved = saveCaptureToGallery(profileFrame, "player_${tag}")
+                if (saved) {
+                    sendStatus("Player card captured: $tag. Waiting for confirmation before checking the masterlist...")
+                }
+            }
+        }
+
         Log.d(TAG, "Candidate $tag seen $candidateCount time(s)")
         if (candidateCount < 3) {
             sendStatus("Possible player tag: $tag (${candidateCount}/3 confirmations). Keep the profile open.")
         }
         if (candidateCount >= 3) {
-            // Save one image only after the tag has been confirmed in three frames.
-            // A set prevents repeated screenshots of the same player card.
-            val shouldSave = synchronized(gallerySavedTags) {
-                gallerySavedTags.add(tag)
-            }
-            if (shouldSave) {
-                saveCaptureToGallery(profileFrame, "player_${tag}")
-                sendStatus("Confirmed player card: $tag. Checking The Outcasts masterlist...")
-            }
-
             if (tag != lastReportedTag) {
                 lastReportedTag = tag
                 Log.i(TAG, "Stable player tag detected: $tag")
