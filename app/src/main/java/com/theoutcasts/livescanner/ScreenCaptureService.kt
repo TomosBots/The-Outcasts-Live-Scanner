@@ -304,7 +304,14 @@ class ScreenCaptureService : Service() {
 
             val detected = findProfileDetails(recognisedText)
             if (detected != null) {
-                recordCandidate(detected.first, detected.second, bitmap)
+                // The main OCR pass prioritises the level/tag row. If it reads
+                // the tag but misses the name, run a second OCR pass over the
+                // narrow name strip of the same profile card. This keeps the
+                // reliable tag path unchanged while giving the name larger,
+                // less cluttered text to recognise.
+                val playerName = detected.second
+                    ?: findPlayerNameInFocusedStrip(bitmap, api)
+                recordCandidate(detected.first, playerName, bitmap)
             } else {
                 // A transition frame should not erase a candidate seen in the previous frame.
                 reportOcrNoMatch(recognisedText)
@@ -339,30 +346,31 @@ class ScreenCaptureService : Service() {
         lastCandidateSeenAt = now
 
         Log.d(TAG, "Candidate $tag seen $candidateCount time(s)")
-        if (candidateCount < 2) {
-            sendStatus("Possible player tag: $tag (${candidateCount}/2 confirmations). Keep the profile open briefly.")
-            return
+        if (candidateCount < 3) {
+            sendStatus("Possible player tag: $tag (${candidateCount}/3 confirmations). Keep the profile open.")
         }
+        if (candidateCount >= 3) {
+            // Only save after the same tag has been read in three frames.
+            // This avoids saving fading/transition cards and the set ensures
+            // that each unique tag is saved only once during this scan session.
+            val shouldSave = synchronized(gallerySavedTags) {
+                gallerySavedTags.add(tag)
+            }
+            if (shouldSave) {
+                val saved = saveCaptureToGallery(profileFrame, "player_${tag}")
+                if (saved) {
+                    sendStatus("Clear player card captured: $tag. Checking the masterlist...")
+                }
+            }
 
-        // Confirm with two matching OCR frames. Each tag is saved and submitted
-        // only once per scan session, even if the same card remains on screen.
-        val shouldSave = synchronized(gallerySavedTags) {
-            gallerySavedTags.add(tag)
-        }
-        if (shouldSave) {
-            val saved = saveCaptureToGallery(profileFrame, "player_${tag}")
-            if (saved) {
-                sendStatus("Player card captured once: $tag. Checking the masterlist...")
+            if (tag != lastReportedTag) {
+                lastReportedTag = tag
+                Log.i(TAG, "Stable player tag detected: $tag")
+                sendStatus("Player tag detected: $tag\nChecking The Outcasts masterlist...")
+                val displayName = candidateName?.takeIf { it.isNotBlank() }
+                submitTagToApi(tag, displayName)
             }
         }
-
-        // submitTagToApi owns the per-session duplicate check. Do not gate new
-        // tags on lastReportedTag: a different card must always be allowed through.
-        lastReportedTag = tag
-        Log.i(TAG, "Confirmed player tag detected: $tag")
-        sendStatus("Player tag detected: $tag\\nChecking The Outcasts masterlist...")
-        val displayName = candidateName?.takeIf { it.isNotBlank() }
-        submitTagToApi(tag, displayName)
     }
 
     private fun reportOcrNoMatch(recognisedText: String) {
@@ -598,6 +606,52 @@ class ScreenCaptureService : Service() {
 
         result.setPixels(pixels, 0, width, 0, 0, width, height)
         return result
+    }
+
+    private fun findPlayerNameInFocusedStrip(source: Bitmap, api: TessBaseAPI): String? {
+        var nameCrop: Bitmap? = null
+        var prepared: Bitmap? = null
+        try {
+            // In the supplied portrait captures, the IGN sits directly below
+            // the avatar and above the Lvl/tag row. This crop isolates that
+            // line and avoids the buttons, background and nearby players.
+            val left = (source.width * 0.12f).toInt().coerceIn(0, source.width - 1)
+            val right = (source.width * 0.88f).toInt().coerceIn(left + 1, source.width)
+            val top = (source.height * 0.22f).toInt().coerceIn(0, source.height - 1)
+            val bottom = (source.height * 0.44f).toInt().coerceIn(top + 1, source.height)
+            nameCrop = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
+            prepared = prepareOcrBitmap(nameCrop)
+
+            api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_SINGLE_LINE)
+            api.setImage(prepared)
+            val focusedText = api.getUTF8Text().orEmpty()
+            Log.d(TAG, "Focused player-name OCR: $focusedText")
+
+            val cleaned = focusedText.lines()
+                .map { line ->
+                    line.replace(Regex("[^\\p{L} '-]"), " ")
+                        .replace(Regex("\\s+"), " ")
+                        .trim(' ', '-', '\'')
+                }
+                .filter { line ->
+                    val letters = line.count { it.isLetter() }
+                    line.length in 2..20 && letters >= 2 &&
+                        line.none { it.isDigit() } &&
+                        !line.contains(Regex("(?i)friends|report|gift|party|level|lvl"))
+                }
+
+            // Prefer a single clean line. If Tesseract returns more than one
+            // plausible line, avoid attaching an uncertain name to a valid tag.
+            return cleaned.distinct().singleOrNull()?.take(20)
+        } catch (e: Exception) {
+            Log.w(TAG, "Focused player-name OCR failed", e)
+            return null
+        } finally {
+            api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_AUTO)
+            try { api.clear() } catch (_: Exception) { }
+            prepared?.let { if (!it.isRecycled) it.recycle() }
+            nameCrop?.let { if (!it.isRecycled && it !== source) it.recycle() }
+        }
     }
 
     private fun findProfileDetails(ocrText: String): Pair<String, String?>? {
