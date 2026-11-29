@@ -333,7 +333,7 @@ class ScreenCaptureService : Service() {
     @Synchronized
     private fun recordCandidate(tag: String, playerName: String?, profileFrame: Bitmap) {
         val now = SystemClock.elapsedRealtime()
-        val isNewCandidate = candidateTag != tag || now - lastCandidateSeenAt > 2500L
+        val isNewCandidate = candidateTag != tag || now - lastCandidateSeenAt > 5000L
 
         if (isNewCandidate) {
             candidateTag = tag
@@ -346,12 +346,12 @@ class ScreenCaptureService : Service() {
         lastCandidateSeenAt = now
 
         Log.d(TAG, "Candidate $tag seen $candidateCount time(s)")
-        if (candidateCount < 3) {
-            sendStatus("Possible player tag: $tag (${candidateCount}/3 confirmations). Keep the profile open.")
+        if (candidateCount < 2) {
+            sendStatus("Possible player tag: $tag (${candidateCount}/2 confirmations). Keep the profile open.")
         }
-        if (candidateCount >= 3) {
-            // Only save after the same tag has been read in three frames.
-            // This avoids saving fading/transition cards and the set ensures
+        if (candidateCount >= 2) {
+            // Save after the same tag has been read in two frames.
+            // This balances transition filtering with catching short-lived cards. The set ensures
             // that each unique tag is saved only once during this scan session.
             val shouldSave = synchronized(gallerySavedTags) {
                 gallerySavedTags.add(tag)
