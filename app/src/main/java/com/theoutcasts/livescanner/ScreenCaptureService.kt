@@ -37,6 +37,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteBuffer
 import java.util.Locale
+import java.util.ArrayDeque
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -79,7 +80,8 @@ class ScreenCaptureService : Service() {
     private var captureHandler: Handler? = null
     private val processingImage = AtomicBoolean(false)
     private val pendingFrameLock = Any()
-    private var pendingFrame: Bitmap? = null
+    private val pendingFrames = ArrayDeque<Bitmap>()
+    private val maxQueuedFrames = 8
     @Volatile private var firstFrameReported = false
     @Volatile private var stopping = false
     private var tessBaseAPI: TessBaseAPI? = null
@@ -254,10 +256,15 @@ class ScreenCaptureService : Service() {
             sendStatus("Screen capture is active (${bitmap.width}x${bitmap.height}). Waiting for a readable player card...")
         }
 
-        // Keep only the newest frame while OCR is busy instead of discarding all new frames.
+        // Keep a bounded FIFO of captured frames while OCR is busy. The old
+        // single pending-frame slot replaced earlier images whenever a new
+        // frame arrived, causing short player cards to be skipped.
         synchronized(pendingFrameLock) {
-            pendingFrame?.let { if (!it.isRecycled) it.recycle() }
-            pendingFrame = bitmap
+            while (pendingFrames.size >= maxQueuedFrames) {
+                val oldest = pendingFrames.removeFirst()
+                if (!oldest.isRecycled) oldest.recycle()
+            }
+            pendingFrames.addLast(bitmap)
         }
         startPendingFrameWorker()
     }
@@ -269,15 +276,13 @@ class ScreenCaptureService : Service() {
                 try {
                     while (!stopping) {
                         val nextFrame = synchronized(pendingFrameLock) {
-                            val next = pendingFrame
-                            pendingFrame = null
-                            next
+                            if (pendingFrames.isEmpty()) null else pendingFrames.removeFirst()
                         } ?: break
                         processOcrFrame(nextFrame)
                     }
                 } finally {
                     processingImage.set(false)
-                    val hasPendingFrame = synchronized(pendingFrameLock) { pendingFrame != null }
+                    val hasPendingFrame = synchronized(pendingFrameLock) { pendingFrames.isNotEmpty() }
                     if (hasPendingFrame && !stopping) startPendingFrameWorker()
                 }
             }
@@ -285,8 +290,10 @@ class ScreenCaptureService : Service() {
             processingImage.set(false)
             Log.e(TAG, "Could not queue OCR worker", e)
             synchronized(pendingFrameLock) {
-                pendingFrame?.let { if (!it.isRecycled) it.recycle() }
-                pendingFrame = null
+                while (pendingFrames.isNotEmpty()) {
+                    val queued = pendingFrames.removeFirst()
+                    if (!queued.isRecycled) queued.recycle()
+                }
             }
         }
     }
@@ -619,20 +626,10 @@ class ScreenCaptureService : Service() {
             // In the supplied portrait captures, the IGN sits directly below
             // the avatar and above the Lvl/tag row. This crop isolates that
             // line and avoids the buttons, background and nearby players.
-            // Use almost the full width of the profile panel: longer IGN names
-            // can extend well beyond the central half of the card.
-            // The name line is just below the avatar and above the level/tag row.
-            // The previous strip started too low and clipped the upper part
-            // of the bold IGN. Move it upward while keeping the level/tag row
-            // below the crop, and retain the wide panel coverage for long names.
-            val left = (source.width * 0.08f).toInt().coerceIn(0, source.width - 1)
-            val right = (source.width * 0.92f).toInt().coerceIn(left + 1, source.width)
-            // The latest portrait captures place the IGN around the middle
-            // of the cropped profile panel, not immediately below its top.
-            // Move the strip down so it covers the name row while staying above
-            // the level/tag row.
-            val top = (source.height * 0.40f).toInt().coerceIn(0, source.height - 1)
-            val bottom = (source.height * 0.55f).toInt().coerceIn(top + 1, source.height)
+            val left = (source.width * 0.25f).toInt().coerceIn(0, source.width - 1)
+            val right = (source.width * 0.75f).toInt().coerceIn(left + 1, source.width)
+            val top = (source.height * 0.29f).toInt().coerceIn(0, source.height - 1)
+            val bottom = (source.height * 0.41f).toInt().coerceIn(top + 1, source.height)
             nameCrop = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
             prepared = prepareOcrBitmap(nameCrop)
 
@@ -650,7 +647,6 @@ class ScreenCaptureService : Service() {
                 .filter { line ->
                     val letters = line.count { it.isLetter() }
                     line.length in 2..20 && letters >= 2 &&
-                        line.count { it.isLetter() } <= 12 &&
                         line.none { it.isDigit() } &&
                         !line.contains(Regex("(?i)friends|report|gift|party|level|lvl"))
                 }
@@ -880,8 +876,10 @@ class ScreenCaptureService : Service() {
         captureHandler = null
         processingImage.set(false)
         synchronized(pendingFrameLock) {
-            pendingFrame?.let { if (!it.isRecycled) it.recycle() }
-            pendingFrame = null
+            while (pendingFrames.isNotEmpty()) {
+                val queued = pendingFrames.removeFirst()
+                if (!queued.isRecycled) queued.recycle()
+            }
         }
         try {
             tessBaseAPI?.recycle()
@@ -924,8 +922,10 @@ class ScreenCaptureService : Service() {
         }
         tessBaseAPI = null
         synchronized(pendingFrameLock) {
-            pendingFrame?.let { if (!it.isRecycled) it.recycle() }
-            pendingFrame = null
+            while (pendingFrames.isNotEmpty()) {
+                val queued = pendingFrames.removeFirst()
+                if (!queued.isRecycled) queued.recycle()
+            }
         }
         ocrExecutor.shutdown()
         networkExecutor.shutdown()
