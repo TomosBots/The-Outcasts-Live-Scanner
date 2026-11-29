@@ -82,13 +82,13 @@ class ScreenCaptureService : Service() {
     private val ocrExecutor = Executors.newSingleThreadExecutor()
     @Volatile private var lastReportedTag: String? = null
     @Volatile private var lastOcrDiagnosticAt = 0L
-    @Volatile private var lastGalleryCaptureAt = 0L
 
     private var candidateTag: String? = null
     private var candidateName: String? = null
     private var candidateCount = 0
     private var lastCandidateSeenAt = 0L
     private val submittedTags = mutableSetOf<String>()
+    private val gallerySavedTags = mutableSetOf<String>()
     private val networkExecutor = Executors.newSingleThreadExecutor()
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -120,8 +120,8 @@ class ScreenCaptureService : Service() {
                     candidateCount = 0
                     lastReportedTag = null
                     lastOcrDiagnosticAt = 0L
-                    lastGalleryCaptureAt = 0L
                     submittedTags.clear()
+                    synchronized(gallerySavedTags) { gallerySavedTags.clear() }
                     startAsForegroundService()
                     val requestedLanguage = intent.getStringExtra(EXTRA_OCR_LANGUAGE)
                         ?.takeIf { it in SUPPORTED_OCR_LANGUAGES }
@@ -296,14 +296,6 @@ class ScreenCaptureService : Service() {
                 return
             }
 
-            // Save a throttled sample of the actual captured game/profile area.
-            // This makes capture failures visible in Gallery even when OCR finds no tag.
-            val captureNow = SystemClock.elapsedRealtime()
-            if (captureNow - lastGalleryCaptureAt >= 5000L) {
-                lastGalleryCaptureAt = captureNow
-                saveCaptureToGallery(bitmap, "scanner_capture")
-            }
-
             val api = tessBaseAPI ?: throw IllegalStateException("Tesseract is not initialised.")
             ocrBitmap = prepareOcrBitmap(bitmap)
             api.setImage(ocrBitmap)
@@ -312,10 +304,7 @@ class ScreenCaptureService : Service() {
 
             val detected = findProfileDetails(recognisedText)
             if (detected != null) {
-                if (candidateTag != detected.first) {
-                    saveCaptureToGallery(bitmap, "player_${detected.first}")
-                }
-                recordCandidate(detected.first, detected.second)
+                recordCandidate(detected.first, detected.second, bitmap)
             } else {
                 // A transition frame should not erase a candidate seen in the previous frame.
                 reportOcrNoMatch(recognisedText)
@@ -335,7 +324,7 @@ class ScreenCaptureService : Service() {
     }
 
     @Synchronized
-    private fun recordCandidate(tag: String, playerName: String?) {
+    private fun recordCandidate(tag: String, playerName: String?, profileFrame: Bitmap) {
         val now = SystemClock.elapsedRealtime()
         if (candidateTag != tag || now - lastCandidateSeenAt > 2500L) {
             candidateTag = tag
@@ -351,12 +340,24 @@ class ScreenCaptureService : Service() {
         if (candidateCount < 3) {
             sendStatus("Possible player tag: $tag (${candidateCount}/3 confirmations). Keep the profile open.")
         }
-        if (candidateCount >= 3 && tag != lastReportedTag) {
-            lastReportedTag = tag
-            Log.i(TAG, "Stable player tag detected: $tag")
-            sendStatus("Player tag detected: $tag\nChecking The Outcasts masterlist...")
-            val displayName = candidateName?.takeIf { it.isNotBlank() }
-            submitTagToApi(tag, displayName)
+        if (candidateCount >= 3) {
+            // Save one image only after the tag has been confirmed in three frames.
+            // A set prevents repeated screenshots of the same player card.
+            val shouldSave = synchronized(gallerySavedTags) {
+                gallerySavedTags.add(tag)
+            }
+            if (shouldSave) {
+                saveCaptureToGallery(profileFrame, "player_${tag}")
+                sendStatus("Confirmed player card: $tag. Checking The Outcasts masterlist...")
+            }
+
+            if (tag != lastReportedTag) {
+                lastReportedTag = tag
+                Log.i(TAG, "Stable player tag detected: $tag")
+                sendStatus("Player tag detected: $tag\nChecking The Outcasts masterlist...")
+                val displayName = candidateName?.takeIf { it.isNotBlank() }
+                submitTagToApi(tag, displayName)
+            }
         }
     }
 
