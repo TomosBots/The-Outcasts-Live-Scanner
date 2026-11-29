@@ -237,7 +237,10 @@ class MainActivity : AppCompatActivity() {
         statusCard.addView(sectionLabel("SCANNER STATUS"))
 
         statusText = TextView(this).apply {
-            text = "Scanner is stopped. Save your API key, then start a scan."
+            text = preferences.getString(
+                "live_scanner_last_status",
+                "Scanner is stopped. Save your API key, then start a scan."
+            ) ?: "Scanner is stopped. Save your API key, then start a scan."
             textSize = 14f
             setTextColor(Color.rgb(232, 226, 245))
             gravity = Gravity.CENTER_VERTICAL
@@ -410,6 +413,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+
+        // Restore statuses generated while the game was covering this activity.
+        statusText.text = preferences.getString(
+            "live_scanner_last_status",
+            statusText.text?.toString().orEmpty()
+        ) ?: statusText.text?.toString().orEmpty()
 
         if (!receiverRegistered) {
             val filter = IntentFilter(ScreenCaptureService.ACTION_STATUS)
