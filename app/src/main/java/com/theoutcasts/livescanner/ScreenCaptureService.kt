@@ -55,6 +55,7 @@ class ScreenCaptureService : Service() {
         private const val ALERT_CHANNEL_ID = "outcasts_scammer_alerts"
         private const val NOTIFICATION_ID = 1001
         private const val ALERT_NOTIFICATION_ID = 1002
+        private const val PREF_LAST_STATUS = "live_scanner_last_status"
         private const val TAG = "OutcastsScanner"
         private const val API_URL =
             "https://the-outcast-welcome-bot-production.up.railway.app/api/live-scan"
@@ -903,11 +904,34 @@ class ScreenCaptureService : Service() {
     }
 
     private fun sendStatus(message: String) {
+        // Keep the latest status even while MainActivity is stopped behind the game.
+        // The activity can restore this message when the user returns to the scanner.
+        getSharedPreferences("outcasts_scanner_settings", Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREF_LAST_STATUS, message)
+            .apply()
+
         sendBroadcast(
             Intent(ACTION_STATUS)
                 .setPackage(packageName)
                 .putExtra(EXTRA_STATUS, message)
         )
+
+        // Also expose the current state in the ongoing notification while the game
+        // is full-screen. Keep the title and notification ID stable.
+        try {
+            val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+                .setContentTitle("The Outcasts Live Scanner")
+                .setContentText(message.replace(Regex("\\s+"), " ").take(180))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(message.take(1000)))
+                .setSmallIcon(android.R.drawable.ic_menu_search)
+                .setOngoing(true)
+                .build()
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.notify(NOTIFICATION_ID, notification)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not update scanner status notification", e)
+        }
     }
 
     private fun stopScanner(message: String) {
