@@ -622,10 +622,13 @@ class ScreenCaptureService : Service() {
             // Use almost the full width of the profile panel: longer IGN names
             // can extend well beyond the central half of the card.
             // The name line is just below the avatar and above the level/tag row.
+            // The previous strip started too low and clipped the upper part
+            // of the bold IGN. Move it upward while keeping the level/tag row
+            // below the crop, and retain the wide panel coverage for long names.
             val left = (source.width * 0.08f).toInt().coerceIn(0, source.width - 1)
             val right = (source.width * 0.92f).toInt().coerceIn(left + 1, source.width)
-            val top = (source.height * 0.27f).toInt().coerceIn(0, source.height - 1)
-            val bottom = (source.height * 0.43f).toInt().coerceIn(top + 1, source.height)
+            val top = (source.height * 0.20f).toInt().coerceIn(0, source.height - 1)
+            val bottom = (source.height * 0.36f).toInt().coerceIn(top + 1, source.height)
             nameCrop = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
             prepared = prepareOcrBitmap(nameCrop)
 
