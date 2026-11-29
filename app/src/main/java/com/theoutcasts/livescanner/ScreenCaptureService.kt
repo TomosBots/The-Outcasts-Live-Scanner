@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
@@ -20,6 +21,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.os.Environment
+import android.provider.MediaStore
 import android.os.IBinder
 import android.util.DisplayMetrics
 import android.util.Log
@@ -79,6 +82,7 @@ class ScreenCaptureService : Service() {
     private val ocrExecutor = Executors.newSingleThreadExecutor()
     @Volatile private var lastReportedTag: String? = null
     @Volatile private var lastOcrDiagnosticAt = 0L
+    @Volatile private var lastGalleryCaptureAt = 0L
 
     private var candidateTag: String? = null
     private var candidateName: String? = null
@@ -116,6 +120,7 @@ class ScreenCaptureService : Service() {
                     candidateCount = 0
                     lastReportedTag = null
                     lastOcrDiagnosticAt = 0L
+                    lastGalleryCaptureAt = 0L
                     submittedTags.clear()
                     startAsForegroundService()
                     val requestedLanguage = intent.getStringExtra(EXTRA_OCR_LANGUAGE)
@@ -291,6 +296,14 @@ class ScreenCaptureService : Service() {
                 return
             }
 
+            // Save a throttled sample of the actual captured game/profile area.
+            // This makes capture failures visible in Gallery even when OCR finds no tag.
+            val captureNow = SystemClock.elapsedRealtime()
+            if (captureNow - lastGalleryCaptureAt >= 5000L) {
+                lastGalleryCaptureAt = captureNow
+                saveCaptureToGallery(bitmap, "scanner_capture")
+            }
+
             val api = tessBaseAPI ?: throw IllegalStateException("Tesseract is not initialised.")
             ocrBitmap = prepareOcrBitmap(bitmap)
             api.setImage(ocrBitmap)
@@ -299,6 +312,9 @@ class ScreenCaptureService : Service() {
 
             val detected = findProfileDetails(recognisedText)
             if (detected != null) {
+                if (candidateTag != detected.first) {
+                    saveCaptureToGallery(bitmap, "player_${detected.first}")
+                }
                 recordCandidate(detected.first, detected.second)
             } else {
                 // A transition frame should not erase a candidate seen in the previous frame.
@@ -370,8 +386,8 @@ class ScreenCaptureService : Service() {
             }
 
             sendStatus(
-                "OCR is reading the game, but no valid 4–5 character tag was found " +
-                    "beside a player level. Keep the profile open.\n$diagnostic"
+                "OCR is reading the game, but no clear 4–5 character player tag was found. " +
+                    "The level is optional. Keep the player card open.\n$diagnostic"
             )
         }
     }
@@ -698,7 +714,87 @@ class ScreenCaptureService : Service() {
         return cropped
     }
 
+    /**
+     * Saves the cropped screen-capture frame to Pictures/OutcastsScanner.
+     * On Android 10+ MediaStore grants this app access to its own images
+     * without requesting broad storage permission.
+     */
+    private fun saveCaptureToGallery(bitmap: Bitmap, label: String): Boolean {
+        val safeLabel = label.replace(Regex("[^A-Za-z0-9_-]"), "_").take(40)
+        val fileName = "Outcasts_${safeLabel}_${System.currentTimeMillis()}.png"
+
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                    put(
+                        MediaStore.MediaColumns.RELATIVE_PATH,
+                        Environment.DIRECTORY_PICTURES + "/OutcastsScanner"
+                    )
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+
+                val uri = contentResolver.insert(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    values
+                ) ?: throw IllegalStateException("Gallery did not create an image entry.")
+
+                try {
+                    contentResolver.openOutputStream(uri)?.use { output ->
+                        if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+                            throw IllegalStateException("Could not encode the captured image.")
+                        }
+                    } ?: throw IllegalStateException("Could not open the Gallery image.")
+                    val completed = ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }
+                    contentResolver.update(uri, completed, null, null)
+                } catch (e: Exception) {
+                    contentResolver.delete(uri, null, null)
+                    throw e
+                }
+            } else {
+                // Legacy Android fallback: save to the app's Pictures folder.
+                // This avoids requesting broad storage access in this patch.
+                val directory = getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+                    ?: throw IllegalStateException("App Pictures folder is unavailable.")
+                if (!directory.exists()) directory.mkdirs()
+                File(directory, fileName).outputStream().use { output ->
+                    if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+                        throw IllegalStateException("Could not encode the captured image.")
+                    }
+                }
+            }
+
+            Log.i(TAG, "Saved capture image: $fileName")
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not save capture image to Gallery", e)
+            sendStatus("Screen frame received, but saving its diagnostic image failed: ${e.message ?: "storage error"}")
+            false
+        }
+    }
+
     private fun sendStatus(message: String) {
+        getSharedPreferences("outcasts_scanner_settings", Context.MODE_PRIVATE)
+            .edit()
+            .putString("live_scanner_last_status", message)
+            .apply()
+
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val ongoing = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("The Outcasts Live Scanner")
+            .setContentText(message.replace(Regex("\\s+"), " ").take(120))
+            .setSmallIcon(android.R.drawable.ic_menu_search)
+            .setOngoing(true)
+            .build()
+        try {
+            manager.notify(NOTIFICATION_ID, ongoing)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Notification permission is unavailable; status is still saved in app storage.", e)
+        }
+
         sendBroadcast(
             Intent(ACTION_STATUS)
                 .setPackage(packageName)
