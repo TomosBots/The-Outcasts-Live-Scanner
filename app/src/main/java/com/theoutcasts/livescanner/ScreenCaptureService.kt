@@ -627,8 +627,12 @@ class ScreenCaptureService : Service() {
             // below the crop, and retain the wide panel coverage for long names.
             val left = (source.width * 0.08f).toInt().coerceIn(0, source.width - 1)
             val right = (source.width * 0.92f).toInt().coerceIn(left + 1, source.width)
-            val top = (source.height * 0.20f).toInt().coerceIn(0, source.height - 1)
-            val bottom = (source.height * 0.36f).toInt().coerceIn(top + 1, source.height)
+            // The latest portrait captures place the IGN around the middle
+            // of the cropped profile panel, not immediately below its top.
+            // Move the strip down so it covers the name row while staying above
+            // the level/tag row.
+            val top = (source.height * 0.40f).toInt().coerceIn(0, source.height - 1)
+            val bottom = (source.height * 0.55f).toInt().coerceIn(top + 1, source.height)
             nameCrop = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
             prepared = prepareOcrBitmap(nameCrop)
 
