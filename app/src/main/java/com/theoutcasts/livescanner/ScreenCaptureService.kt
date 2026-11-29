@@ -58,7 +58,7 @@ class ScreenCaptureService : Service() {
         private const val API_URL =
             "https://the-outcast-welcome-bot-production.up.railway.app/api/live-scan"
 
-        private val TAG_PATTERN = Regex("(?i)(?<![a-z0-9])[a-z0-9]{4,5}(?![a-z0-9])")
+        private val TAG_PATTERN = Regex("(?i)(?<![a-z0-9])[a-z0-9]{4,6}(?![a-z0-9])")
         private val LEVEL_PATTERN = Regex("(?i)\\b(?:lvl|level)\\.?\\s*\\d+\\b")
         private const val DEFAULT_OCR_LANGUAGE = "eng"
         private val SUPPORTED_OCR_LANGUAGES = setOf(
@@ -386,7 +386,7 @@ class ScreenCaptureService : Service() {
             }
 
             sendStatus(
-                "OCR is reading the game, but no clear 4–5 character player tag was found. " +
+                "OCR is reading the game, but no clear 4–6 character player tag was found. " +
                     "The level is optional. Keep the player card open.\n$diagnostic"
             )
         }
@@ -542,15 +542,20 @@ class ScreenCaptureService : Service() {
     }
 
     /**
-     * Keep the full captured screen because the player profile is centred.
+     * Crop tightly to the player-card text row seen in the supplied full-screen
+     * portrait screenshots. The profile card is centred; the player name and
+     * level/tag row sit just below its avatar. Excluding the avatar, buttons,
+     * surrounding characters, chat and scenery prevents unrelated OCR hits.
+     *
+     * These proportions are calibrated for the supplied portrait layout. If the
+     * game changes its UI scale or the device uses a different layout, adjust
+     * the four fractions below using a new Gallery sample.
      */
     private fun cropGamePane(source: Bitmap): Bitmap {
-        // Sunday City player cards are centred in full-screen portrait mode.
-        // Keep a generous central region containing the player name, level and tag.
-        val left = (source.width * 0.14f).toInt().coerceIn(0, source.width - 1)
-        val top = (source.height * 0.12f).toInt().coerceIn(0, source.height - 1)
-        val right = (source.width * 0.86f).toInt().coerceIn(left + 1, source.width)
-        val bottom = (source.height * 0.92f).toInt().coerceIn(top + 1, source.height)
+        val left = (source.width * 0.28f).toInt().coerceIn(0, source.width - 1)
+        val top = (source.height * 0.375f).toInt().coerceIn(0, source.height - 1)
+        val right = (source.width * 0.73f).toInt().coerceIn(left + 1, source.width)
+        val bottom = (source.height * 0.455f).toInt().coerceIn(top + 1, source.height)
         return Bitmap.createBitmap(source, left, top, right - left, bottom - top).also {
             if (it !== source && !source.isRecycled) source.recycle()
         }
@@ -594,9 +599,9 @@ class ScreenCaptureService : Service() {
         // The tag is the priority. The player name can be up to 12 characters.
         // A level label is useful as a positional clue when OCR reads it, but
         // it is NOT required for a tag to be accepted.
-        val tagToken = Regex("(?i)(?<![a-z0-9])[a-z0-9]{4,5}(?![a-z0-9])")
+        val tagToken = Regex("(?i)(?<![a-z0-9])[a-z0-9]{4,6}(?![a-z0-9])")
         val levelThenTag = Regex(
-            "(?i)\\b(?:lvl|level)\\.?\\s*\\d+\\s*[:|,;._-]?\\s*([a-z0-9]{4,5})\\b"
+            "(?i)\\b(?:lvl|level)\\.?\\s*\\d+\\s*[:|,;._-]?\\s*([a-z0-9]{4,6})\\b"
         )
 
         // Best case: the card row is read as "Lvl 801 d5qu5".
@@ -613,7 +618,7 @@ class ScreenCaptureService : Service() {
 
         // Fallback for frames where OCR misses "Lvl 801":
         // The card name and tag are adjacent in the card's text block.
-        // Only consider a 4-5 character token on a line immediately after
+        // Only consider a 4-6 character token on a line immediately after
         // a short player-name line (maximum 12 characters), or on the same
         // line as that name. This avoids treating unrelated screen text as tags.
         for (index in lines.indices) {
@@ -647,7 +652,7 @@ class ScreenCaptureService : Service() {
             }
         }
 
-        Log.d(TAG, "No 4-5 character player tag found. OCR lines: ${lines.take(18).joinToString(" | ")}")
+        Log.d(TAG, "No 4-6 character player tag found. OCR lines: ${lines.take(18).joinToString(" | ")}")
         return null
     }
 
