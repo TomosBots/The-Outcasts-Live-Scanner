@@ -575,38 +575,76 @@ class ScreenCaptureService : Service() {
         val lines = ocrText.lines().map { it.trim() }.filter { it.isNotBlank() }
         if (lines.isEmpty()) return null
 
-        // OCR may put the level and tag on separate lines or combine them.
-        // Search a small neighbourhood around each 4-6 character candidate.
+        // The tag is the priority. The player name can be up to 12 characters.
+        // A level label is useful as a positional clue when OCR reads it, but
+        // it is NOT required for a tag to be accepted.
+        val tagToken = Regex("(?i)(?<![a-z0-9])[a-z0-9]{4,5}(?![a-z0-9])")
+        val levelThenTag = Regex(
+            "(?i)\\b(?:lvl|level)\\.?\\s*\\d+\\s*[:|,;._-]?\\s*([a-z0-9]{4,5})\\b"
+        )
+
+        // Best case: the card row is read as "Lvl 801 d5qu5".
+        // Accept the tag after the level, but do not depend on the level elsewhere.
         for (index in lines.indices) {
-            val candidates = TAG_PATTERN.findAll(lines[index])
-                .map { it.value.lowercase(Locale.ROOT) }
-                .distinct()
-                .toList()
-
-            if (candidates.size != 1) continue
-
-            val contextStart = maxOf(0, index - 2)
-            val contextEnd = minOf(lines.lastIndex, index + 2)
-            val nearbyText = lines.subList(contextStart, contextEnd + 1).joinToString(" ")
-            val hasLevelContext = LEVEL_PATTERN.containsMatchIn(nearbyText)
-            if (!hasLevelContext) continue
-
-            val tag = candidates.first()
-            val name = (contextStart..index)
-                .map { lines[it] }
-                .firstOrNull { line ->
-                    !LEVEL_PATTERN.containsMatchIn(line) &&
-                        TAG_PATTERN.findAll(line).none() &&
-                        line.any { it.isLetter() } &&
-                        line.length <= 100
-                }
-                ?.take(100)
-
-            Log.i(TAG, "Profile candidate accepted by OCR parser: tag=$tag; context=$nearbyText")
-            return tag to name
+            val match = levelThenTag.find(lines[index])
+            if (match != null) {
+                val tag = match.groupValues[1].lowercase(Locale.ROOT)
+                val name = findPlayerName(lines, index)
+                Log.i(TAG, "Player-card tag found: tag=$tag; name=$name")
+                return tag to name
+            }
         }
 
-        Log.d(TAG, "No profile tag candidate found. OCR lines: ${lines.take(18).joinToString(" | ")}")
+        // Fallback for frames where OCR misses "Lvl 801":
+        // The card name and tag are adjacent in the card's text block.
+        // Only consider a 4-5 character token on a line immediately after
+        // a short player-name line (maximum 12 characters), or on the same
+        // line as that name. This avoids treating unrelated screen text as tags.
+        for (index in lines.indices) {
+            val nameLine = lines[index]
+                .replace(Regex("[^\\p{L}\\p{N} ]"), "")
+                .trim()
+
+            if (nameLine.length !in 2..12 ||
+                nameLine.any { it.isDigit() } ||
+                nameLine.count { it.isLetter() } < 2
+            ) continue
+
+            val nextLine = lines.getOrNull(index + 1).orEmpty()
+            val sameLineCandidates = tagToken.findAll(lines[index])
+                .map { it.value.lowercase(Locale.ROOT) }
+                .filter { it != nameLine.lowercase(Locale.ROOT) }
+                .toList()
+            val nextLineCandidates = tagToken.findAll(nextLine)
+                .map { it.value.lowercase(Locale.ROOT) }
+                .toList()
+
+            val candidate = when {
+                nextLineCandidates.size == 1 -> nextLineCandidates.first()
+                sameLineCandidates.size == 1 -> sameLineCandidates.first()
+                else -> null
+            }
+
+            if (candidate != null) {
+                Log.i(TAG, "Player-card tag found without level text: tag=$candidate; name=$nameLine")
+                return candidate to nameLine
+            }
+        }
+
+        Log.d(TAG, "No 4-5 character player tag found. OCR lines: ${lines.take(18).joinToString(" | ")}")
+        return null
+    }
+
+    private fun findPlayerName(lines: List<String>, levelLineIndex: Int): String? {
+        // The name is normally on the line immediately before the level/tag row.
+        for (index in (levelLineIndex - 1).downTo(maxOf(0, levelLineIndex - 3))) {
+            val line = lines[index]
+                .replace(Regex("[^\\p{L} ]"), "")
+                .trim()
+            if (line.length !in 2..12) continue
+            if (line.count { it.isLetter() } < 2) continue
+            return line
+        }
         return null
     }
 
