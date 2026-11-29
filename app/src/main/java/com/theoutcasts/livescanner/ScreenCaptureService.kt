@@ -5,7 +5,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
-import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
@@ -18,8 +17,6 @@ import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -30,7 +27,6 @@ import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import com.googlecode.tesseract.android.TessBaseAPI
 import java.io.File
-import java.io.FileOutputStream
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -55,16 +51,18 @@ class ScreenCaptureService : Service() {
         private const val ALERT_CHANNEL_ID = "outcasts_scammer_alerts"
         private const val NOTIFICATION_ID = 1001
         private const val ALERT_NOTIFICATION_ID = 1002
-        private const val PREF_LAST_STATUS = "live_scanner_last_status"
         private const val TAG = "OutcastsScanner"
         private const val API_URL =
             "https://the-outcast-welcome-bot-production.up.railway.app/api/live-scan"
 
-        private val TAG_PATTERN = Regex("(?i)^[^a-z0-9]*([a-z0-9]{4,6})[^a-z0-9]*$")
-        private val LEVEL_PATTERN = Regex("(?i)\\b(?:l[vv][li1]|level)\\.?\\s*\\d{1,5}\\b")
-        private val LEVEL_AND_TAG_PATTERN = Regex("(?i)\\b(?:l[vv][li1]|level)\\.?\\s*\\d{1,5}\\s+([a-z0-9]{4,6})\\b")
+        private val TAG_PATTERN = Regex("(?i)(?<![a-z0-9])[a-z0-9]{4,5}(?![a-z0-9])")
+        private val LEVEL_PATTERN = Regex("(?i)\\b(?:lvl|level)\\.?\\s*\\d+\\b")
         private const val DEFAULT_OCR_LANGUAGE = "eng"
-        private val SUPPORTED_OCR_LANGUAGES = setOf("eng")
+        private val SUPPORTED_OCR_LANGUAGES = setOf(
+            "eng",
+            "rus",
+            "ara"
+        )
     }
 
     private var mediaProjection: MediaProjection? = null
@@ -73,18 +71,19 @@ class ScreenCaptureService : Service() {
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
     private val processingImage = AtomicBoolean(false)
+    private val pendingFrameLock = Any()
+    private var pendingFrame: Bitmap? = null
     @Volatile private var firstFrameReported = false
     @Volatile private var stopping = false
     private var tessBaseAPI: TessBaseAPI? = null
     private val ocrExecutor = Executors.newSingleThreadExecutor()
     @Volatile private var lastReportedTag: String? = null
     @Volatile private var lastOcrDiagnosticAt = 0L
-    @Volatile private var lastDiagnosticImagesAt = 0L
 
     private var candidateTag: String? = null
     private var candidateName: String? = null
     private var candidateCount = 0
-    @Volatile private var lastCandidateSeenAt = 0L
+    private var lastCandidateSeenAt = 0L
     private val submittedTags = mutableSetOf<String>()
     private val networkExecutor = Executors.newSingleThreadExecutor()
 
@@ -115,14 +114,13 @@ class ScreenCaptureService : Service() {
                     candidateTag = null
                     candidateName = null
                     candidateCount = 0
-                    lastCandidateSeenAt = 0L
                     lastReportedTag = null
                     lastOcrDiagnosticAt = 0L
-                    lastDiagnosticImagesAt = 0L
                     submittedTags.clear()
                     startAsForegroundService()
-                    // English is the only supported OCR language.
-                    val requestedLanguage = DEFAULT_OCR_LANGUAGE
+                    val requestedLanguage = intent.getStringExtra(EXTRA_OCR_LANGUAGE)
+                        ?.takeIf { it in SUPPORTED_OCR_LANGUAGES }
+                        ?: DEFAULT_OCR_LANGUAGE
                     prepareTesseract(requestedLanguage)
                     startScanner(resultCode, resultData)
                 } catch (e: Exception) {
@@ -226,241 +224,123 @@ class ScreenCaptureService : Service() {
             null
         } ?: return
 
-        if (!processingImage.compareAndSet(false, true)) {
-            image.close()
-            return
-        }
-
-        val profileCrops = try {
-            createProfileCandidates(imageToBitmap(image))
+        val bitmap = try {
+            cropGamePane(imageToBitmap(image))
         } catch (e: Exception) {
             Log.e(TAG, "Could not convert/crop screen image", e)
-            emptyList()
+            null
         } finally {
             image.close()
         }
 
-        if (profileCrops.isEmpty()) {
-            processingImage.set(false)
-            sendStatus("A screen frame arrived, but it could not be converted into profile scan areas.")
+        if (bitmap == null) {
+            sendStatus("A screen frame arrived, but it could not be converted.")
             return
         }
 
         if (!firstFrameReported) {
             firstFrameReported = true
-            val firstCrop = profileCrops.first()
-            val sample = sampleBitmapPixels(firstCrop)
-            Log.i(
-                TAG,
-                "First frame produced ${profileCrops.size} profile scan area(s); " +
-                    "first=${firstCrop.width}x${firstCrop.height}; " +
-                    "brightness=${sample.first}; variation=${sample.second}"
-            )
-            sendStatus("Screen frame received. Checking the full game view and both split-screen sides...")
+            val sample = sampleBitmapPixels(bitmap)
+            Log.i(TAG, "First profile-area frame=${bitmap.width}x${bitmap.height}; brightness=${sample.first}; variation=${sample.second}")
+            sendStatus("Screen capture is active (${bitmap.width}x${bitmap.height}). Waiting for a readable player card...")
         }
 
-        ocrExecutor.execute {
-            var diagnosticCrop: Bitmap? = null
-            var diagnosticOcr: Bitmap? = null
-            var recognisedForDiagnostic = ""
-            try {
-                val api = tessBaseAPI ?: throw IllegalStateException("Tesseract is not initialised.")
-                var detected: Pair<String, String?>? = null
+        // Keep only the newest frame while OCR is busy instead of discarding all new frames.
+        synchronized(pendingFrameLock) {
+            pendingFrame?.let { if (!it.isRecycled) it.recycle() }
+            pendingFrame = bitmap
+        }
+        startPendingFrameWorker()
+    }
 
-                // Check each half first to keep Discord text out of the OCR where
-                // possible. The full-width candidate is the fallback for full-screen mode.
-                for ((index, crop) in profileCrops.withIndex()) {
-                    // The profile card is translucent even when fully open. Try two
-                    // segmentation modes so Tesseract can read the name and the
-                    // level/tag row whether it sees the card as one block or separate lines.
-                    for (pageMode in listOf(
-                        TessBaseAPI.PageSegMode.PSM_AUTO,
-                        TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK,
-                        TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT
-                    )) {
-                        var processed: Bitmap? = null
-                        try {
-                            processed = prepareOcrBitmap(crop)
-                            api.setPageSegMode(pageMode)
-                            api.setImage(processed)
-                            val text = api.getUTF8Text().orEmpty()
-                            Log.d(
-                                TAG,
-                                "OCR candidate $index mode=$pageMode ${processed.width}x${processed.height}; " +
-                                    "recognised ${text.length} characters:\n$text"
-                            )
-
-                            if (diagnosticCrop == null || text.length > recognisedForDiagnostic.length) {
-                                diagnosticCrop = crop
-                                diagnosticOcr?.recycle()
-                                diagnosticOcr = processed
-                                recognisedForDiagnostic = text
-                                processed = null
-                            }
-
-                            val match = findProfileDetails(text)
-                            if (match != null) {
-                                detected = match
-                                Log.i(TAG, "Profile detected in scan area $index: ${match.second} / ${match.first}")
-                                break
-                            }
-                        } finally {
-                            try {
-                                api.clear()
-                            } catch (e: Exception) {
-                                Log.w(TAG, "Could not clear Tesseract candidate $index", e)
-                            }
-                            if (processed != null && !processed.isRecycled) processed.recycle()
-                        }
+    private fun startPendingFrameWorker() {
+        if (!processingImage.compareAndSet(false, true)) return
+        try {
+            ocrExecutor.execute {
+                try {
+                    while (!stopping) {
+                        val nextFrame = synchronized(pendingFrameLock) {
+                            val next = pendingFrame
+                            pendingFrame = null
+                            next
+                        } ?: break
+                        processOcrFrame(nextFrame)
                     }
-                    if (detected != null) break
+                } finally {
+                    processingImage.set(false)
+                    val hasPendingFrame = synchronized(pendingFrameLock) { pendingFrame != null }
+                    if (hasPendingFrame && !stopping) startPendingFrameWorker()
                 }
-
-                if (detected != null) {
-                    recordCandidate(detected.first, detected.second)
-                } else {
-                    // A brief OCR miss can happen because the card is translucent,
-                    // another avatar overlaps it, or an animation is playing. Do not
-                    // throw away a nearly-complete confirmation count on one bad frame.
-                    val now = SystemClock.elapsedRealtime()
-                    if (candidateTag != null && now - lastCandidateSeenAt > 3500L) {
-                        Log.d(TAG, "Clearing stale candidate after OCR timeout: $candidateTag")
-                        candidateTag = null
-                        candidateName = null
-                        candidateCount = 0
-                    }
-                    reportOcrNoMatch(recognisedForDiagnostic)
-                    if (diagnosticCrop != null && diagnosticOcr != null) {
-                        saveOcrDiagnosticImages(diagnosticCrop!!, diagnosticOcr)
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Offline text recognition failed", e)
-                sendStatus("Offline text recognition failed: ${e.message ?: "unknown error"}")
-            } finally {
-                if (diagnosticOcr != null && !diagnosticOcr!!.isRecycled) diagnosticOcr!!.recycle()
-                profileCrops.forEach { if (!it.isRecycled) it.recycle() }
-                processingImage.set(false)
             }
+        } catch (e: Exception) {
+            processingImage.set(false)
+            Log.e(TAG, "Could not queue OCR worker", e)
+            synchronized(pendingFrameLock) {
+                pendingFrame?.let { if (!it.isRecycled) it.recycle() }
+                pendingFrame = null
+            }
+        }
+    }
+
+    private fun processOcrFrame(bitmap: Bitmap) {
+        var ocrBitmap: Bitmap? = null
+        try {
+            val sample = sampleBitmapPixels(bitmap)
+            if (sample.first < 3 || sample.second < 3) {
+                Log.d(TAG, "Skipping near-black/blank frame: brightness=${sample.first}, variation=${sample.second}")
+                return
+            }
+
+            val api = tessBaseAPI ?: throw IllegalStateException("Tesseract is not initialised.")
+            ocrBitmap = prepareOcrBitmap(bitmap)
+            api.setImage(ocrBitmap)
+            val recognisedText = api.getUTF8Text().orEmpty()
+            Log.d(TAG, "OCR frame ${ocrBitmap.width}x${ocrBitmap.height}; recognised ${recognisedText.length} characters:\n$recognisedText")
+
+            val detected = findProfileDetails(recognisedText)
+            if (detected != null) {
+                recordCandidate(detected.first, detected.second)
+            } else {
+                // A transition frame should not erase a candidate seen in the previous frame.
+                reportOcrNoMatch(recognisedText)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Offline text recognition failed", e)
+            sendStatus("Offline text recognition failed: ${e.message ?: "unknown error"}")
+        } finally {
+            try {
+                tessBaseAPI?.clear()
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not clear the previous OCR frame", e)
+            }
+            if (ocrBitmap != null && !ocrBitmap.isRecycled && ocrBitmap !== bitmap) ocrBitmap.recycle()
+            if (!bitmap.isRecycled) bitmap.recycle()
         }
     }
 
     @Synchronized
     private fun recordCandidate(tag: String, playerName: String?) {
-        lastCandidateSeenAt = SystemClock.elapsedRealtime()
-        if (candidateTag == tag) {
-            candidateCount++
-            if (!playerName.isNullOrBlank()) candidateName = playerName
-        } else {
-            // A different tag means a different player card has been opened.
-            // Start its own confirmation count immediately.
+        val now = SystemClock.elapsedRealtime()
+        if (candidateTag != tag || now - lastCandidateSeenAt > 2500L) {
             candidateTag = tag
             candidateName = playerName
             candidateCount = 1
+        } else {
+            candidateCount++
+            if (!playerName.isNullOrBlank()) candidateName = playerName
         }
+        lastCandidateSeenAt = now
 
         Log.d(TAG, "Candidate $tag seen $candidateCount time(s)")
         if (candidateCount < 3) {
             sendStatus("Possible player tag: $tag (${candidateCount}/3 confirmations). Keep the profile open.")
         }
         if (candidateCount >= 3 && tag != lastReportedTag) {
-            val displayName = candidateName?.takeIf { it.isNotBlank() }
-            if (displayName == null) {
-                // The tag can become readable before the name on a translucent
-                // or fading card. Do not mark it as reported until both are read.
-                // Subsequent frames will retry while this same card remains open.
-                sendStatus("Tag $tag is readable, but the player name is not clear yet. Keep the profile open.")
-                return
-            }
-
             lastReportedTag = tag
-            Log.i(TAG, "Stable player profile detected: $displayName / $tag")
-            sendStatus("Player profile detected: $displayName ($tag)\\nChecking The Outcasts masterlist...")
+            Log.i(TAG, "Stable player tag detected: $tag")
+            sendStatus("Player tag detected: $tag\nChecking The Outcasts masterlist...")
+            val displayName = candidateName?.takeIf { it.isNotBlank() }
             submitTagToApi(tag, displayName)
-        }
-    }
-
-    private fun saveOcrDiagnosticImages(cropBitmap: Bitmap, ocrBitmap: Bitmap?) {
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastDiagnosticImagesAt < 8000L) return
-        lastDiagnosticImagesAt = now
-
-        fun saveToPictures(bitmap: Bitmap, fileName: String): String {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-                    put(
-                        MediaStore.Images.Media.RELATIVE_PATH,
-                        Environment.DIRECTORY_PICTURES + "/OutcastsScannerDiagnostics"
-                    )
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                }
-
-                val uri = contentResolver.insert(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    values
-                ) ?: throw IllegalStateException("Could not create diagnostic image in Pictures.")
-
-                try {
-                    contentResolver.openOutputStream(uri)?.use { output ->
-                        if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
-                            throw IllegalStateException("Could not encode $fileName.")
-                        }
-                    } ?: throw IllegalStateException("Could not open output for $fileName.")
-
-                    val completed = ContentValues().apply {
-                        put(MediaStore.Images.Media.IS_PENDING, 0)
-                    }
-                    contentResolver.update(uri, completed, null, null)
-                    return uri.toString()
-                } catch (e: Exception) {
-                    contentResolver.delete(uri, null, null)
-                    throw e
-                }
-            } else {
-                val pictures = Environment.getExternalStoragePublicDirectory(
-                    Environment.DIRECTORY_PICTURES
-                )
-                val directory = File(pictures, "OutcastsScannerDiagnostics")
-                if (!directory.exists() && !directory.mkdirs()) {
-                    throw IllegalStateException("Could not create ${directory.absolutePath}")
-                }
-                val file = File(directory, fileName)
-                FileOutputStream(file).use { output ->
-                    if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
-                        throw IllegalStateException("Could not encode $fileName.")
-                    }
-                }
-                return file.absolutePath
-            }
-        }
-
-        try {
-            val cropLocation = saveToPictures(cropBitmap, "last_profile_crop.png")
-            var processedLocation = "not available"
-            if (ocrBitmap != null && !ocrBitmap.isRecycled) {
-                processedLocation = saveToPictures(
-                    ocrBitmap,
-                    "last_tesseract_input.png"
-                )
-            }
-
-            Log.i(
-                TAG,
-                "OCR diagnostic images saved to Pictures/OutcastsScannerDiagnostics. " +
-                    "Crop=$cropLocation; Tesseract input=$processedLocation"
-            )
-            sendStatus(
-                "OCR diagnostic images saved in Pictures/OutcastsScannerDiagnostics. " +
-                    "Open Gallery or My Files > Pictures > OutcastsScannerDiagnostics, " +
-                    "then upload last_profile_crop.png and last_tesseract_input.png here."
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "Could not save OCR diagnostic images to Pictures", e)
-            sendStatus(
-                "Could not save OCR diagnostic images: ${e.message ?: "unknown error"}"
-            )
         }
     }
 
@@ -490,8 +370,8 @@ class ScreenCaptureService : Service() {
             }
 
             sendStatus(
-                "Profile name, level and 4–6 character tag are being scanned, but the pair was not clear. " +
-                    "Keep the player profile open.\n$diagnostic"
+                "OCR is reading the game, but no valid 4–5 character tag was found " +
+                    "beside a player level. Keep the profile open.\n$diagnostic"
             )
         }
     }
@@ -507,7 +387,6 @@ class ScreenCaptureService : Service() {
         ).getString("live_scanner_api_key", "").orEmpty()
 
         if (apiKey.isBlank()) {
-            synchronized(submittedTags) { submittedTags.remove(tag) }
             sendStatus("Tag $tag detected, but the Railway API key is missing. Save it in the app.")
             return
         }
@@ -541,8 +420,7 @@ class ScreenCaptureService : Service() {
 
                 if (code !in 200..299) {
                     Log.e(TAG, "Live scan API returned HTTP $code: $responseText")
-                    synchronized(submittedTags) { submittedTags.remove(tag) }
-                    sendStatus("Tag $tag detected, but Railway returned HTTP $code: $responseText")
+                    sendStatus("Tag $tag detected, but Railway returned HTTP $code. Check the API key and bot logs.")
                     return@execute
                 }
 
@@ -555,16 +433,10 @@ class ScreenCaptureService : Service() {
                     val suffix = if (discordSent) "Discord alert sent." else "Phone alert shown; Discord alert may not have sent."
                     sendStatus("🚨 SCAMMER MATCH: $tag\n$suffix Verify the visible tag before taking action.")
                 } else {
-                    val discordMessage = if (discordSent) {
-                        "Discord notification sent."
-                    } else {
-                        "Railway check completed, but Discord did not confirm a notification."
-                    }
-                    sendStatus("Player: ${playerName ?: "Name not detected"}\\nTag $tag checked: $status. $discordMessage")
+                    sendStatus("Player: ${playerName ?: "Name not detected"}\\nTag $tag checked: $status. No scammer-masterlist match.")
                 }
                 Log.i(TAG, "API result for $tag: $status; discordAlertSent=$discordSent")
             } catch (e: Exception) {
-                synchronized(submittedTags) { submittedTags.remove(tag) }
                 Log.e(TAG, "Could not contact live scan API for $tag", e)
                 sendStatus("Tag $tag detected, but the Railway check failed: ${e.message ?: "network error"}")
             } finally {
@@ -629,7 +501,7 @@ class ScreenCaptureService : Service() {
             )
         }
 
-        api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK)
+        api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_AUTO)
         tessBaseAPI = api
         sendStatus("OCR ready: $language. Only this language model is loaded.")
     }
@@ -654,100 +526,27 @@ class ScreenCaptureService : Service() {
     }
 
     /**
-     * Build overlapping scan areas for full-screen and split-screen layouts.
-     * Full width is checked first; then both halves are checked independently,
-     * so the game can be on either side of Discord.
+     * Keep the full captured screen because the player profile is centred.
      */
-    private fun createProfileCandidates(source: Bitmap): List<Bitmap> {
-        if (source.width < 4 || source.height < 4) {
-            if (!source.isRecycled) source.recycle()
-            return emptyList()
+    private fun cropGamePane(source: Bitmap): Bitmap {
+        // Sunday City player cards are centred in full-screen portrait mode.
+        // Keep a generous central region containing the player name, level and tag.
+        val left = (source.width * 0.14f).toInt().coerceIn(0, source.width - 1)
+        val top = (source.height * 0.12f).toInt().coerceIn(0, source.height - 1)
+        val right = (source.width * 0.86f).toInt().coerceIn(left + 1, source.width)
+        val bottom = (source.height * 0.92f).toInt().coerceIn(top + 1, source.height)
+        return Bitmap.createBitmap(source, left, top, right - left, bottom - top).also {
+            if (it !== source && !source.isRecycled) source.recycle()
         }
-
-        val sourceWidth = source.width
-        val sourceHeight = source.height
-        val top = (sourceHeight * 0.04f).toInt().coerceIn(0, sourceHeight - 2)
-        val bottom = (sourceHeight * 0.96f).toInt().coerceIn(top + 1, sourceHeight)
-        val verticalHeight = bottom - top
-
-        fun makeCrop(leftFraction: Float, rightFraction: Float): Bitmap? {
-            val left = (source.width * leftFraction).toInt().coerceIn(0, source.width - 1)
-            val right = (source.width * rightFraction).toInt().coerceIn(left + 1, source.width)
-            if (right - left < 4 || verticalHeight < 4) return null
-            return Bitmap.createBitmap(source, left, top, right - left, verticalHeight)
-        }
-
-        // Detect a mostly black/unused split-screen pane and scan the game pane first.
-        fun halfHasContent(left: Float, right: Float): Boolean {
-            val xStart = (sourceWidth * left).toInt().coerceIn(0, sourceWidth - 1)
-            val xEnd = (sourceWidth * right).toInt().coerceIn(xStart + 1, sourceWidth)
-            var total = 0L
-            var samples = 0
-            for (row in 0 until 8) {
-                for (column in 0 until 8) {
-                    val x = (xStart + column * (xEnd - xStart - 1) / 7).coerceIn(0, sourceWidth - 1)
-                    val y = (row * (sourceHeight - 1) / 7).coerceIn(0, sourceHeight - 1)
-                    val pixel = source.getPixel(x, y)
-                    val grey = (0.299 * Color.red(pixel) +
-                        0.587 * Color.green(pixel) +
-                        0.114 * Color.blue(pixel)).toInt()
-                    total += grey
-                    samples++
-                }
-            }
-            return samples > 0 && total / samples > 18L
-        }
-
-        val leftActive = halfHasContent(0.0f, 0.49f)
-        val rightActive = halfHasContent(0.51f, 1.0f)
-        val candidates = mutableListOf<Bitmap>()
-
-        try {
-            when {
-                leftActive && !rightActive -> {
-                    // Game on the left; companion app or unused pane on the right.
-                    makeCrop(0.00f, 0.54f)?.let { candidates.add(it) }
-                    makeCrop(0.12f, 0.88f)?.let { candidates.add(it) }
-                    makeCrop(0.04f, 0.96f)?.let { candidates.add(it) }
-                    makeCrop(0.46f, 1.00f)?.let { candidates.add(it) }
-                }
-                rightActive && !leftActive -> {
-                    // Game on the right, matching the supplied split-screen example.
-                    makeCrop(0.46f, 1.00f)?.let { candidates.add(it) }
-                    makeCrop(0.12f, 0.88f)?.let { candidates.add(it) }
-                    makeCrop(0.04f, 0.96f)?.let { candidates.add(it) }
-                    makeCrop(0.00f, 0.54f)?.let { candidates.add(it) }
-                }
-                else -> {
-                    // Full-screen game, or both halves contain visible content.
-                    makeCrop(0.12f, 0.88f)?.let { candidates.add(it) }
-                    makeCrop(0.00f, 0.54f)?.let { candidates.add(it) }
-                    makeCrop(0.46f, 1.00f)?.let { candidates.add(it) }
-                    makeCrop(0.04f, 0.96f)?.let { candidates.add(it) }
-                }
-            }
-        } finally {
-            if (!source.isRecycled) source.recycle()
-        }
-
-        Log.i(
-            TAG,
-            "Created ${candidates.size} OCR candidate crops from full display " +
-                "(${sourceWidth}x${sourceHeight}); leftActive=$leftActive; rightActive=$rightActive; " +
-                "vertical range=$top..$bottom"
-        )
-        return candidates
     }
 
     /**
-     * Enlarges and enhances the small name/tag crop for text recognition.
-     * The original cropped bitmap is not modified.
+     * Enlarges and enhances the captured game pane for small-text recognition.
+     * The original captured bitmap is not modified.
      */
     private fun prepareOcrBitmap(source: Bitmap): Bitmap {
-        // Three-times enlargement makes the small outlined profile text
-        // large enough for Tesseract to distinguish individual characters.
-        val scaledWidth = (source.width * 3).coerceAtLeast(1)
-        val scaledHeight = (source.height * 3).coerceAtLeast(1)
+        val scaledWidth = (source.width * 2).coerceAtLeast(1)
+        val scaledHeight = (source.height * 2).coerceAtLeast(1)
         val scaled = Bitmap.createScaledBitmap(source, scaledWidth, scaledHeight, true)
         val result = scaled.copy(Bitmap.Config.ARGB_8888, true)
         if (scaled !== source && !scaled.isRecycled) scaled.recycle()
@@ -764,7 +563,7 @@ class ScreenCaptureService : Service() {
                 0.587 * Color.green(pixel) +
                 0.114 * Color.blue(pixel)
             ).toInt()
-            val enhanced = (((grey - 128) * 1.35) + 128).toInt().coerceIn(0, 255)
+            val enhanced = (((grey - 128) * 1.6) + 128).toInt().coerceIn(0, 255)
             pixels[i] = Color.rgb(enhanced, enhanced, enhanced)
         }
 
@@ -773,83 +572,41 @@ class ScreenCaptureService : Service() {
     }
 
     private fun findProfileDetails(ocrText: String): Pair<String, String?>? {
-        val lines = ocrText.lines()
-            .map { it.trim().replace(Regex("\\s+"), " ") }
-            .filter { it.isNotBlank() }
-
+        val lines = ocrText.lines().map { it.trim() }.filter { it.isNotBlank() }
         if (lines.isEmpty()) return null
 
-        fun cleanName(raw: String): String? {
-            val cleaned = raw
-                .replace(Regex("[^\\p{L}\\p{M} '\\-_]"), "")
-                .replace(Regex("\\s+"), " ")
-                .trim()
-            if (cleaned.length !in 2..40) return null
-            if (!cleaned.any { it.isLetter() }) return null
-            if (LEVEL_PATTERN.containsMatchIn(cleaned)) return null
-            if (cleaned.equals("friends list is full", true)) return null
-            if (cleaned.equals("gift a party", true)) return null
-            if (cleaned.equals("report", true)) return null
-            return cleaned
-        }
-
-        fun nameBefore(levelLineIndex: Int): String? {
-            for (distance in 1..3) {
-                val candidateIndex = levelLineIndex - distance
-                if (candidateIndex !in lines.indices) continue
-                val candidate = cleanName(lines[candidateIndex]) ?: continue
-                return candidate
-            }
-            return null
-        }
-
-        fun validTag(raw: String): String? {
-            val normalized = raw.lowercase(Locale.ROOT)
-            if (normalized.length !in 4..6) return null
-            // A tag must contain at least one letter; this rejects level numbers
-            // and random numeric fragments from the game background.
-            if (normalized.none { it.isLetter() }) return null
-            return normalized
-        }
-
+        // OCR may put the level and tag on separate lines or combine them.
+        // Search a small neighbourhood around each 4-6 character candidate.
         for (index in lines.indices) {
-            val line = lines[index]
+            val candidates = TAG_PATTERN.findAll(lines[index])
+                .map { it.value.lowercase(Locale.ROOT) }
+                .distinct()
+                .toList()
 
-            // Expected row: "Lvl 3125 1cbmi0". The player name may be on the
-            // previous OCR line OR at the start of this same OCR line.
-            val combined = LEVEL_AND_TAG_PATTERN.find(line)
-            if (combined != null) {
-                val tag = validTag(combined.groupValues[1]) ?: continue
-                val nameOnSameLine = cleanName(line.substring(0, combined.range.first))
-                val name = nameOnSameLine ?: nameBefore(index) ?: continue
-                Log.i(TAG, "Profile name/tag accepted: name=$name; tag=$tag")
-                return tag to name
-            }
+            if (candidates.size != 1) continue
 
-            // Some OCR layouts put the level and tag on separate lines.
-            if (LEVEL_PATTERN.containsMatchIn(line)) {
-                val nameOnSameLine = cleanName(line.substringBefore(LEVEL_PATTERN.find(line)!!.value))
-                val name = nameOnSameLine ?: nameBefore(index)
+            val contextStart = maxOf(0, index - 2)
+            val contextEnd = minOf(lines.lastIndex, index + 2)
+            val nearbyText = lines.subList(contextStart, contextEnd + 1).joinToString(" ")
+            val hasLevelContext = LEVEL_PATTERN.containsMatchIn(nearbyText)
+            if (!hasLevelContext) continue
 
-                if (index + 1 < lines.size) {
-                    val nextLine = lines[index + 1]
-                    val match = TAG_PATTERN.matchEntire(nextLine)
-                    if (match != null) {
-                        val tag = validTag(match.groupValues[1])
-                        if (tag != null && name != null) {
-                            Log.i(TAG, "Split profile name/tag accepted: name=$name; tag=$tag")
-                            return tag to name
-                        }
-                    }
+            val tag = candidates.first()
+            val name = (contextStart..index)
+                .map { lines[it] }
+                .firstOrNull { line ->
+                    !LEVEL_PATTERN.containsMatchIn(line) &&
+                        TAG_PATTERN.findAll(line).none() &&
+                        line.any { it.isLetter() } &&
+                        line.length <= 100
                 }
-            }
+                ?.take(100)
+
+            Log.i(TAG, "Profile candidate accepted by OCR parser: tag=$tag; context=$nearbyText")
+            return tag to name
         }
 
-        Log.d(
-            TAG,
-            "No complete profile name/level/tag sequence. OCR lines: " +
-                lines.take(10).joinToString(" | ")
-        )
+        Log.d(TAG, "No profile tag candidate found. OCR lines: ${lines.take(18).joinToString(" | ")}")
         return null
     }
 
@@ -904,34 +661,11 @@ class ScreenCaptureService : Service() {
     }
 
     private fun sendStatus(message: String) {
-        // Keep the latest status even while MainActivity is stopped behind the game.
-        // The activity can restore this message when the user returns to the scanner.
-        getSharedPreferences("outcasts_scanner_settings", Context.MODE_PRIVATE)
-            .edit()
-            .putString(PREF_LAST_STATUS, message)
-            .apply()
-
         sendBroadcast(
             Intent(ACTION_STATUS)
                 .setPackage(packageName)
                 .putExtra(EXTRA_STATUS, message)
         )
-
-        // Also expose the current state in the ongoing notification while the game
-        // is full-screen. Keep the title and notification ID stable.
-        try {
-            val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-                .setContentTitle("The Outcasts Live Scanner")
-                .setContentText(message.replace(Regex("\\s+"), " ").take(180))
-                .setStyle(NotificationCompat.BigTextStyle().bigText(message.take(1000)))
-                .setSmallIcon(android.R.drawable.ic_menu_search)
-                .setOngoing(true)
-                .build()
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            manager.notify(NOTIFICATION_ID, notification)
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not update scanner status notification", e)
-        }
     }
 
     private fun stopScanner(message: String) {
@@ -959,6 +693,10 @@ class ScreenCaptureService : Service() {
         captureThread = null
         captureHandler = null
         processingImage.set(false)
+        synchronized(pendingFrameLock) {
+            pendingFrame?.let { if (!it.isRecycled) it.recycle() }
+            pendingFrame = null
+        }
         try {
             tessBaseAPI?.recycle()
         } catch (e: Exception) {
@@ -967,9 +705,7 @@ class ScreenCaptureService : Service() {
         tessBaseAPI = null
         firstFrameReported = false
         candidateTag = null
-        candidateName = null
         candidateCount = 0
-        lastCandidateSeenAt = 0L
         lastReportedTag = null
         lastOcrDiagnosticAt = 0L
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -1001,6 +737,10 @@ class ScreenCaptureService : Service() {
             Log.w(TAG, "Error releasing Tesseract", e)
         }
         tessBaseAPI = null
+        synchronized(pendingFrameLock) {
+            pendingFrame?.let { if (!it.isRecycled) it.recycle() }
+            pendingFrame = null
+        }
         ocrExecutor.shutdown()
         networkExecutor.shutdown()
         super.onDestroy()
