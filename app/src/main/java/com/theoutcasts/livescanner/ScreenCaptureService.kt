@@ -339,31 +339,30 @@ class ScreenCaptureService : Service() {
         lastCandidateSeenAt = now
 
         Log.d(TAG, "Candidate $tag seen $candidateCount time(s)")
-        if (candidateCount < 3) {
-            sendStatus("Possible player tag: $tag (${candidateCount}/3 confirmations). Keep the profile open.")
+        if (candidateCount < 2) {
+            sendStatus("Possible player tag: $tag (${candidateCount}/2 confirmations). Keep the profile open briefly.")
+            return
         }
-        if (candidateCount >= 3) {
-            // Only save after the same tag has been read in three frames.
-            // This avoids saving fading/transition cards and the set ensures
-            // that each unique tag is saved only once during this scan session.
-            val shouldSave = synchronized(gallerySavedTags) {
-                gallerySavedTags.add(tag)
-            }
-            if (shouldSave) {
-                val saved = saveCaptureToGallery(profileFrame, "player_${tag}")
-                if (saved) {
-                    sendStatus("Clear player card captured: $tag. Checking the masterlist...")
-                }
-            }
 
-            if (tag != lastReportedTag) {
-                lastReportedTag = tag
-                Log.i(TAG, "Stable player tag detected: $tag")
-                sendStatus("Player tag detected: $tag\nChecking The Outcasts masterlist...")
-                val displayName = candidateName?.takeIf { it.isNotBlank() }
-                submitTagToApi(tag, displayName)
+        // Confirm with two matching OCR frames. Each tag is saved and submitted
+        // only once per scan session, even if the same card remains on screen.
+        val shouldSave = synchronized(gallerySavedTags) {
+            gallerySavedTags.add(tag)
+        }
+        if (shouldSave) {
+            val saved = saveCaptureToGallery(profileFrame, "player_${tag}")
+            if (saved) {
+                sendStatus("Player card captured once: $tag. Checking the masterlist...")
             }
         }
+
+        // submitTagToApi owns the per-session duplicate check. Do not gate new
+        // tags on lastReportedTag: a different card must always be allowed through.
+        lastReportedTag = tag
+        Log.i(TAG, "Confirmed player tag detected: $tag")
+        sendStatus("Player tag detected: $tag\\nChecking The Outcasts masterlist...")
+        val displayName = candidateName?.takeIf { it.isNotBlank() }
+        submitTagToApi(tag, displayName)
     }
 
     private fun reportOcrNoMatch(recognisedText: String) {
