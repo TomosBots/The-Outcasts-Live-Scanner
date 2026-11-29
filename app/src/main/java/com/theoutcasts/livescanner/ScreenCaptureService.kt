@@ -552,10 +552,13 @@ class ScreenCaptureService : Service() {
      * the four fractions below using a new Gallery sample.
      */
     private fun cropGamePane(source: Bitmap): Bitmap {
-        val left = (source.width * 0.28f).toInt().coerceIn(0, source.width - 1)
-        val top = (source.height * 0.375f).toInt().coerceIn(0, source.height - 1)
-        val right = (source.width * 0.73f).toInt().coerceIn(left + 1, source.width)
-        val bottom = (source.height * 0.455f).toInt().coerceIn(top + 1, source.height)
+        // Keep the full central profile panel, not just a thin text strip.
+        // The panel's vertical position shifts slightly between game layouts,
+        // so include the avatar/name and the level + tag row below it.
+        val left = (source.width * 0.22f).toInt().coerceIn(0, source.width - 1)
+        val top = (source.height * 0.27f).toInt().coerceIn(0, source.height - 1)
+        val right = (source.width * 0.78f).toInt().coerceIn(left + 1, source.width)
+        val bottom = (source.height * 0.69f).toInt().coerceIn(top + 1, source.height)
         return Bitmap.createBitmap(source, left, top, right - left, bottom - top).also {
             if (it !== source && !source.isRecycled) source.recycle()
         }
