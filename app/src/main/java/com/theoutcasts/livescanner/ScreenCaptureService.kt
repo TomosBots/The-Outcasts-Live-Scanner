@@ -60,6 +60,10 @@ class ScreenCaptureService : Service() {
 
         private val TAG_PATTERN = Regex("(?i)(?<![a-z0-9])[a-z0-9]{4,6}(?![a-z0-9])")
         private val LEVEL_PATTERN = Regex("(?i)\\b(?:lvl|level)\\.?\\s*\\d+\\b")
+        private val NON_PLAYER_TAG_WORDS = setOf(
+            "report", "friend", "friends", "gift", "party", "full",
+            "close", "level", "unknown", "add", "list", "scan"
+        )
         private const val DEFAULT_OCR_LANGUAGE = "eng"
         private val SUPPORTED_OCR_LANGUAGES = setOf(
             "eng",
@@ -615,10 +619,10 @@ class ScreenCaptureService : Service() {
             // In the supplied portrait captures, the IGN sits directly below
             // the avatar and above the Lvl/tag row. This crop isolates that
             // line and avoids the buttons, background and nearby players.
-            val left = (source.width * 0.12f).toInt().coerceIn(0, source.width - 1)
-            val right = (source.width * 0.88f).toInt().coerceIn(left + 1, source.width)
-            val top = (source.height * 0.22f).toInt().coerceIn(0, source.height - 1)
-            val bottom = (source.height * 0.44f).toInt().coerceIn(top + 1, source.height)
+            val left = (source.width * 0.25f).toInt().coerceIn(0, source.width - 1)
+            val right = (source.width * 0.75f).toInt().coerceIn(left + 1, source.width)
+            val top = (source.height * 0.29f).toInt().coerceIn(0, source.height - 1)
+            val bottom = (source.height * 0.41f).toInt().coerceIn(top + 1, source.height)
             nameCrop = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
             prepared = prepareOcrBitmap(nameCrop)
 
@@ -672,47 +676,17 @@ class ScreenCaptureService : Service() {
             val match = levelThenTag.find(lines[index])
             if (match != null) {
                 val tag = match.groupValues[1].lowercase(Locale.ROOT)
+                if (tag in NON_PLAYER_TAG_WORDS) continue
                 val name = findPlayerName(lines, index)
                 Log.i(TAG, "Player-card tag found: tag=$tag; name=$name")
                 return tag to name
             }
         }
 
-        // Fallback for frames where OCR misses "Lvl 801":
-        // The card name and tag are adjacent in the card's text block.
-        // Only consider a 4-6 character token on a line immediately after
-        // a short player-name line (maximum 12 characters), or on the same
-        // line as that name. This avoids treating unrelated screen text as tags.
-        for (index in lines.indices) {
-            val nameLine = lines[index]
-                .replace(Regex("[^\\p{L}\\p{N} ]"), "")
-                .trim()
-
-            if (nameLine.length !in 2..12 ||
-                nameLine.any { it.isDigit() } ||
-                nameLine.count { it.isLetter() } < 2
-            ) continue
-
-            val nextLine = lines.getOrNull(index + 1).orEmpty()
-            val sameLineCandidates = tagToken.findAll(lines[index])
-                .map { it.value.lowercase(Locale.ROOT) }
-                .filter { it != nameLine.lowercase(Locale.ROOT) }
-                .toList()
-            val nextLineCandidates = tagToken.findAll(nextLine)
-                .map { it.value.lowercase(Locale.ROOT) }
-                .toList()
-
-            val candidate = when {
-                nextLineCandidates.size == 1 -> nextLineCandidates.first()
-                sameLineCandidates.size == 1 -> sameLineCandidates.first()
-                else -> null
-            }
-
-            if (candidate != null) {
-                Log.i(TAG, "Player-card tag found without level text: tag=$candidate; name=$nameLine")
-                return candidate to nameLine
-            }
-        }
+        // The profile cards shown by the user consistently display the tag
+        // on the same row as "Lvl <number>". Do not guess tags from unrelated
+        // nearby words: buttons such as REPORT, FRIEND, GIFT and PARTY can
+        // otherwise be mistaken for player tags.
 
         Log.d(TAG, "No 4-6 character player tag found. OCR lines: ${lines.take(18).joinToString(" | ")}")
         return null
