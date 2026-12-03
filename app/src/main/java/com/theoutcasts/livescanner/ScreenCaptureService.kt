@@ -57,8 +57,7 @@ class ScreenCaptureService : Service() {
         private const val ALERT_NOTIFICATION_ID = 1002
         private const val TAG = "OutcastsScanner"
         private const val API_URL =
-            "https://the-outcast-welcome-bot-production.up.railway.app/api/live-scan"
-
+         "https://outcast-welcomer-development.up.railway.app/api/live-scan"
         private val TAG_PATTERN = Regex("(?i)(?<![a-z0-9])[a-z0-9]{4,6}(?![a-z0-9])")
         private val LEVEL_PATTERN = Regex("(?i)\\b(?:lvl|level)\\.?\\s*\\d+\\b")
         private val NON_PLAYER_TAG_WORDS = setOf(
