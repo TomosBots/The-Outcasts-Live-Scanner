@@ -57,8 +57,7 @@ class ScreenCaptureService : Service() {
         private const val ALERT_NOTIFICATION_ID = 1002
         private const val TAG = "OutcastsScanner"
         private const val API_URL =
-            "https://the-outcast-welcome-bot-production.up.railway.app/api/live-scan"
-
+         "https://outcast-welcomer-development.up.railway.app/api/live-scan"
         private val TAG_PATTERN = Regex("(?i)(?<![a-z0-9])[a-z0-9]{4,6}(?![a-z0-9])")
         private val LEVEL_PATTERN = Regex("(?i)\\b(?:lvl|level)\\.?\\s*\\d+\\b")
         private val NON_PLAYER_TAG_WORDS = setOf(
@@ -370,14 +369,14 @@ class ScreenCaptureService : Service() {
             if (shouldSave) {
                 val saved = saveCaptureToGallery(profileFrame, "player_${tag}")
                 if (saved) {
-                    sendStatus("Clear player card captured: $tag. Checking the masterlist...")
+                    sendStatus("Clear player card captured: $tag. Checking your subscription features...")
                 }
             }
 
             if (tag != lastReportedTag) {
                 lastReportedTag = tag
                 Log.i(TAG, "Stable player tag detected: $tag")
-                sendStatus("Player tag detected: $tag\nChecking The Outcasts masterlist...")
+                sendStatus("Player tag detected: $tag\nChecking your subscription features...")
                 val displayName = candidateName?.takeIf { it.isNotBlank() }
                 submitTagToApi(tag, displayName)
             }
@@ -421,13 +420,12 @@ class ScreenCaptureService : Service() {
             if (!submittedTags.add(tag)) return
         }
 
-        val apiKey = getSharedPreferences(
-            "outcasts_scanner_settings",
-            Context.MODE_PRIVATE
-        ).getString("live_scanner_api_key", "").orEmpty()
+        val sessionToken = ScannerSessionStore.getToken(this).orEmpty()
+        val deviceId = getSharedPreferences("outcasts_scanner_settings", Context.MODE_PRIVATE)
+            .getString("customer_device_id", "").orEmpty()
 
-        if (apiKey.isBlank()) {
-            sendStatus("Tag $tag detected, but the Railway API key is missing. Save it in the app.")
+        if (sessionToken.isBlank() || deviceId.isBlank()) {
+            sendStatus("Tag $tag detected, but your customer session is missing. Return to the app and sign in again.")
             return
         }
 
@@ -439,7 +437,8 @@ class ScreenCaptureService : Service() {
                     connectTimeout = 12000
                     readTimeout = 12000
                     doOutput = true
-                    setRequestProperty("Authorization", "Bearer $apiKey")
+                    setRequestProperty("Authorization", "Bearer $sessionToken")
+                    setRequestProperty("x-device-id", deviceId)
                     setRequestProperty("Content-Type", "application/json; charset=utf-8")
                     setRequestProperty("Accept", "application/json")
                 }
@@ -460,20 +459,32 @@ class ScreenCaptureService : Service() {
 
                 if (code !in 200..299) {
                     Log.e(TAG, "Live scan API returned HTTP $code: $responseText")
-                    sendStatus("Tag $tag detected, but Railway returned HTTP $code. Check the API key and bot logs.")
+                    sendStatus(when (code) {
+                        401 -> "Your customer session expired or this device is not registered. Sign in again."
+                        403 -> "Scanner access is locked. An active Basic or Premium subscription is required."
+                        503 -> "The Premium masterlist service is temporarily unavailable. Please try again shortly."
+                        else -> "Tag $tag detected, but the scanner service returned HTTP $code. Please try again later."
+                    })
                     return@execute
                 }
 
                 val response = JSONObject(responseText)
                 val status = response.optString("status", "UNKNOWN")
                 val discordSent = response.optBoolean("discordAlertSent", false)
+                val masterlistChecked = response.optBoolean("masterlistChecked", false)
+                val plan = response.optString("plan", "basic").uppercase()
 
                 if (status == "SCAMMER_MATCH") {
                     showScammerNotification(tag, playerName)
                     val suffix = if (discordSent) "Discord alert sent." else "Phone alert shown; Discord alert may not have sent."
                     sendStatus("🚨 SCAMMER MATCH: $tag\n$suffix Verify the visible tag before taking action.")
                 } else {
-                    sendStatus("Player: ${playerName ?: "Name not detected"}\\nTag $tag checked: $status. No scammer-masterlist match.")
+                    val detail = if (masterlistChecked) {
+                        "No scammer-masterlist match."
+                    } else {
+                        "Masterlist search is a Premium feature."
+                    }
+                    sendStatus("Player: ${playerName ?: "Name not detected"}\nTag $tag checked: $status ($plan). $detail")
                 }
                 Log.i(TAG, "API result for $tag: $status; discordAlertSent=$discordSent")
             } catch (e: Exception) {
