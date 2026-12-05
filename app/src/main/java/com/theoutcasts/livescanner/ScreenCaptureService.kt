@@ -62,14 +62,11 @@ class ScreenCaptureService : Service() {
         private val LEVEL_PATTERN = Regex("(?i)\\b(?:lvl|level)\\.?\\s*\\d+\\b")
         private val NON_PLAYER_TAG_WORDS = setOf(
             "report", "friend", "friends", "gift", "party", "full",
-            "close", "level", "unknown", "add", "list", "scan"
+            "close", "level", "unknown", "add", "list", "scan", "tag"
         )
         private const val DEFAULT_OCR_LANGUAGE = "eng"
-        private val SUPPORTED_OCR_LANGUAGES = setOf(
-            "eng",
-            "rus",
-            "ara"
-        )
+        // The live scanner intentionally uses English OCR only.
+        private val SUPPORTED_OCR_LANGUAGES = setOf("eng")
     }
 
     private var mediaProjection: MediaProjection? = null
@@ -307,13 +304,7 @@ class ScreenCaptureService : Service() {
             }
 
             val api = tessBaseAPI ?: throw IllegalStateException("Tesseract is not initialised.")
-            // The captured player pane can contain large black letterbox bars
-            // when the game is displayed landscape inside the phone's portrait
-            // screen. Remove those bars and isolate the centred profile card
-            // before OCR so Tesseract does not waste most of its pixels on black.
-            ocrBitmap = preparePlayerCardOcrBitmap(bitmap)
-            api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_AUTO)
-            api.setVariable("tessedit_char_whitelist", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+            ocrBitmap = prepareOcrBitmap(bitmap)
             api.setImage(ocrBitmap)
             val recognisedText = api.getUTF8Text().orEmpty()
             Log.d(TAG, "OCR frame ${ocrBitmap.width}x${ocrBitmap.height}; recognised ${recognisedText.length} characters:\n$recognisedText")
@@ -478,28 +469,19 @@ class ScreenCaptureService : Service() {
                 val status = response.optString("status", "UNKNOWN")
                 val discordSent = response.optBoolean("discordAlertSent", false)
                 val masterlistChecked = response.optBoolean("masterlistChecked", false)
-                val personalListMatch = response.optBoolean("personalListMatch", false)
-                val masterlistMatch = response.optBoolean("masterlistMatch", false)
                 val plan = response.optString("plan", "basic").uppercase()
 
                 if (status == "SCAMMER_MATCH") {
-                    val source = when {
-                        personalListMatch && masterlistMatch -> "YOUR PERSONAL LIST AND THE OUTCASTS MASTERLIST"
-                        personalListMatch -> "YOUR PERSONAL SCAMMER LIST"
-                        masterlistMatch -> "THE OUTCASTS MASTERLIST"
-                        else -> "A SCAMMER LIST"
-                    }
-                    showScammerNotification(tag, playerName, source)
+                    showScammerNotification(tag, playerName)
                     val suffix = if (discordSent) "Discord alert sent." else "Phone alert shown; Discord alert may not have sent."
-                    sendStatus("🚨 SCAMMER MATCH: $tag\nMatched: $source\n$suffix Verify the visible tag before taking action.")
+                    sendStatus("🚨 SCAMMER MATCH: $tag\n$suffix Verify the visible tag before taking action.")
                 } else {
-                    val personalDetail = "No match in your personal list."
-                    val masterlistDetail = if (masterlistChecked) {
-                        "No match in The Outcasts masterlist."
+                    val detail = if (masterlistChecked) {
+                        "No scammer-masterlist match."
                     } else {
-                        "The Outcasts masterlist search is a Premium feature."
+                        "Masterlist search is a Premium feature."
                     }
-                    sendStatus("Player: ${playerName ?: "Name not detected"}\nTag $tag checked: $status ($plan). $personalDetail $masterlistDetail")
+                    sendStatus("Player: ${playerName ?: "Name not detected"}\nTag $tag checked: $status ($plan). $detail")
                 }
                 Log.i(TAG, "API result for $tag: $status; discordAlertSent=$discordSent")
             } catch (e: Exception) {
@@ -511,15 +493,15 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun showScammerNotification(tag: String, playerName: String?, source: String) {
+    private fun showScammerNotification(tag: String, playerName: String?) {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val notification = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
             .setContentTitle("🚨 SCAMMER TAG MATCH")
-            .setContentText("${playerName ?: "Player name unknown"} — $tag matched $source.")
+            .setContentText("${playerName ?: "Player name unknown"} — $tag matches the masterlist.")
             .setStyle(
                 NotificationCompat.BigTextStyle().bigText(
-                    "Player: ${playerName ?: "Name not detected"}\\nTag: $tag\\nMatch source: $source. Verify the visible tag before taking any moderation action."
+                    "Player: ${playerName ?: "Name not detected"}\\nTag: $tag exactly matches The Outcasts scammer masterlist. Verify the visible tag before taking any moderation action."
                 )
             )
             .setPriority(NotificationCompat.PRIORITY_MAX)
@@ -615,67 +597,12 @@ class ScreenCaptureService : Service() {
     }
 
     /**
-     * Finds the non-black game area, then crops the centred player profile card.
-     * On the supplied Samsung capture the landscape game is letterboxed inside
-     * a portrait frame, leaving roughly one third of the saved image black at
-     * the top and bottom. The bounds are detected from image pixels rather
-     * than fixed screen coordinates so different display sizes still work.
+     * Enlarges and enhances the captured game pane for small-text recognition.
+     * The original captured bitmap is not modified.
      */
-    private fun preparePlayerCardOcrBitmap(source: Bitmap): Bitmap {
-        val width = source.width
-        val height = source.height
-        if (width < 20 || height < 20) return prepareOcrBitmap(source)
-
-        val rowStep = maxOf(1, width / 120)
-        val rowMeans = DoubleArray(height)
-        for (y in 0 until height) {
-            var total = 0L
-            var samples = 0
-            var x = 0
-            while (x < width) {
-                val pixel = source.getPixel(x, y)
-                total += (Color.red(pixel) + Color.green(pixel) + Color.blue(pixel)) / 3
-                samples++
-                x += rowStep
-            }
-            rowMeans[y] = if (samples == 0) 0.0 else total.toDouble() / samples
-        }
-
-        // Treat rows with a small amount of real image detail as active. A
-        // modest threshold avoids mistaking pure black letterboxing for game.
-        val activeRows = (0 until height).filter { rowMeans[it] > 8.0 }
-        if (activeRows.isEmpty()) return prepareOcrBitmap(source)
-        val activeTop = activeRows.first()
-        val activeBottom = activeRows.last() + 1
-        val activeHeight = activeBottom - activeTop
-        if (activeHeight < height * 0.25) return prepareOcrBitmap(source)
-
-        // Keep a little margin around the game image, then focus on the middle
-        // panel where the avatar, IGN and level/tag row are displayed.
-        val contentTop = (activeTop + activeHeight * 0.04f).toInt().coerceIn(0, height - 1)
-        val contentBottom = (activeBottom - activeHeight * 0.04f).toInt().coerceIn(contentTop + 1, height)
-        val left = (width * 0.16f).toInt().coerceIn(0, width - 1)
-        val right = (width * 0.84f).toInt().coerceIn(left + 1, width)
-        // The useful OCR rows are the IGN and the level/tag line. Keep enough
-        // vertical margin for both, but exclude the lower action buttons.
-        val cardTop = (contentTop + (contentBottom - contentTop) * 0.25f).toInt()
-        val cardBottom = (contentTop + (contentBottom - contentTop) * 0.62f).toInt()
-        val cropTop = cardTop.coerceIn(0, height - 1)
-        val cropBottom = cardBottom.coerceIn(cropTop + 1, height)
-        val focusedLeft = (width * 0.20f).toInt().coerceIn(0, width - 1)
-        val focusedRight = (width * 0.80f).toInt().coerceIn(focusedLeft + 1, width)
-        val focused = Bitmap.createBitmap(source, focusedLeft, cropTop, focusedRight - focusedLeft, cropBottom - cropTop)
-        return try {
-            prepareOcrBitmap(focused, 3)
-        } finally {
-            if (!focused.isRecycled) focused.recycle()
-        }
-    }
-
-    /** Enlarges and enhances an OCR crop without modifying its source bitmap. */
-    private fun prepareOcrBitmap(source: Bitmap, scale: Int = 2): Bitmap {
-        val scaledWidth = (source.width * scale).coerceAtLeast(1)
-        val scaledHeight = (source.height * scale).coerceAtLeast(1)
+    private fun prepareOcrBitmap(source: Bitmap): Bitmap {
+        val scaledWidth = (source.width * 2).coerceAtLeast(1)
+        val scaledHeight = (source.height * 2).coerceAtLeast(1)
         val scaled = Bitmap.createScaledBitmap(source, scaledWidth, scaledHeight, true)
         val result = scaled.copy(Bitmap.Config.ARGB_8888, true)
         if (scaled !== source && !scaled.isRecycled) scaled.recycle()
@@ -692,35 +619,12 @@ class ScreenCaptureService : Service() {
                 0.587 * Color.green(pixel) +
                 0.114 * Color.blue(pixel)
             ).toInt()
-            val enhanced = (((grey - 128) * 1.8) + 128).toInt().coerceIn(0, 255)
+            val enhanced = (((grey - 128) * 1.6) + 128).toInt().coerceIn(0, 255)
             pixels[i] = Color.rgb(enhanced, enhanced, enhanced)
         }
 
         result.setPixels(pixels, 0, width, 0, 0, width, height)
         return result
-    }
-
-    private fun findNonBlackVerticalBounds(source: Bitmap): Pair<Int, Int> {
-        val step = maxOf(1, source.width / 120)
-        var first = -1
-        var last = -1
-        for (y in 0 until source.height) {
-            var total = 0L
-            var count = 0
-            var x = 0
-            while (x < source.width) {
-                val pixel = source.getPixel(x, y)
-                total += (Color.red(pixel) + Color.green(pixel) + Color.blue(pixel)) / 3
-                count++
-                x += step
-            }
-            val mean = if (count == 0) 0.0 else total.toDouble() / count
-            if (mean > 8.0) {
-                if (first < 0) first = y
-                last = y
-            }
-        }
-        return if (first >= 0 && last > first) first to (last + 1) else 0 to source.height
     }
 
     private fun findPlayerNameInFocusedStrip(source: Bitmap, api: TessBaseAPI): String? {
@@ -730,15 +634,10 @@ class ScreenCaptureService : Service() {
             // In the supplied portrait captures, the IGN sits directly below
             // the avatar and above the Lvl/tag row. This crop isolates that
             // line and avoids the buttons, background and nearby players.
-            val contentBounds = findNonBlackVerticalBounds(source)
-            val activeTop = contentBounds.first
-            val activeBottom = contentBounds.second
-            val activeHeight = (activeBottom - activeTop).coerceAtLeast(1)
-            val left = (source.width * 0.22f).toInt().coerceIn(0, source.width - 1)
-            val right = (source.width * 0.78f).toInt().coerceIn(left + 1, source.width)
-            // IGN sits below the avatar and above the level/tag row.
-            val top = (activeTop + activeHeight * 0.27f).toInt().coerceIn(0, source.height - 1)
-            val bottom = (activeTop + activeHeight * 0.48f).toInt().coerceIn(top + 1, source.height)
+            val left = (source.width * 0.25f).toInt().coerceIn(0, source.width - 1)
+            val right = (source.width * 0.75f).toInt().coerceIn(left + 1, source.width)
+            val top = (source.height * 0.29f).toInt().coerceIn(0, source.height - 1)
+            val bottom = (source.height * 0.41f).toInt().coerceIn(top + 1, source.height)
             nameCrop = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
             prepared = prepareOcrBitmap(nameCrop)
 
@@ -778,33 +677,57 @@ class ScreenCaptureService : Service() {
         val lines = ocrText.lines().map { it.trim() }.filter { it.isNotBlank() }
         if (lines.isEmpty()) return null
 
-        // The tag is the priority. The player name can be up to 12 characters.
-        // A level label is useful as a positional clue when OCR reads it, but
-        // it is NOT required for a tag to be accepted.
-        val tagToken = Regex("(?i)(?<![a-z0-9])[a-z0-9]{4,6}(?![a-z0-9])")
+        // A level is a positional clue, not a requirement for a valid tag.
+        // Some game layouts/Tesseract passes return the level and tag on
+        // separate lines, so check the level row and the next two OCR lines.
+        val levelPattern = Regex("""(?i)\b(?:lvl|level)\.?\s*\d+\b""")
         val levelThenTag = Regex(
-            "(?i)\\b(?:lvl|level)\\.?\\s*\\d+\\s*[:|,;._-]?\\s*([a-z0-9]{4,6})\\b"
+            """(?i)\b(?:lvl|level)\.?\s*\d+\s*[:|,;._-]?\s*([a-z0-9]{4,6})\b"""
+        )
+        val standaloneTag = Regex(
+            """(?i)^\s*(?:tag\s*[:#-]?\s*)?([a-z0-9]{4,6})\s*$"""
         )
 
-        // Best case: the card row is read as "Lvl 801 d5qu5".
-        // Accept the tag after the level, but do not depend on the level elsewhere.
         for (index in lines.indices) {
-            val match = levelThenTag.find(lines[index])
-            if (match != null) {
-                val tag = match.groupValues[1].lowercase(Locale.ROOT)
+            val sameLineMatch = levelThenTag.find(lines[index])
+            if (sameLineMatch != null) {
+                val tag = sameLineMatch.groupValues[1].lowercase(Locale.ROOT)
+                if (tag !in NON_PLAYER_TAG_WORDS) {
+                    val name = findPlayerName(lines, index)
+                    Log.i(TAG, "Player-card tag found on level row: tag=$tag; name=$name")
+                    return tag to name
+                }
+            }
+
+            if (!levelPattern.containsMatchIn(lines[index])) continue
+
+            // Tesseract can split a visually adjacent level/tag row into
+            // separate lines, e.g. "Lvl 4464" followed by "ltxjq".
+            // Only accept a clean, standalone 4–6 character token here so
+            // nearby buttons and descriptive text are not treated as tags.
+            val lastNearbyLine = minOf(index + 2, lines.lastIndex)
+            for (nearbyIndex in (index + 1)..lastNearbyLine) {
+                val separateLineMatch = standaloneTag.matchEntire(lines[nearbyIndex])
+                if (separateLineMatch == null) continue
+
+                val tag = separateLineMatch.groupValues[1].lowercase(Locale.ROOT)
                 if (tag in NON_PLAYER_TAG_WORDS) continue
+
                 val name = findPlayerName(lines, index)
-                Log.i(TAG, "Player-card tag found: tag=$tag; name=$name")
+                Log.i(
+                    TAG,
+                    "Player-card tag found below level row: tag=$tag; name=$name; " +
+                        "levelLine='${lines[index]}'; tagLine='${lines[nearbyIndex]}'"
+                )
                 return tag to name
             }
         }
 
-        // The profile cards shown by the user consistently display the tag
-        // on the same row as "Lvl <number>". Do not guess tags from unrelated
-        // nearby words: buttons such as REPORT, FRIEND, GIFT and PARTY can
-        // otherwise be mistaken for player tags.
-
-        Log.d(TAG, "No 4-6 character player tag found. OCR lines: ${lines.take(18).joinToString(" | ")}")
+        Log.d(
+            TAG,
+            "No 4–6 character player tag found beside a level row. " +
+                "OCR lines: ${lines.take(18).joinToString(" | ")}"
+        )
         return null
     }
 
