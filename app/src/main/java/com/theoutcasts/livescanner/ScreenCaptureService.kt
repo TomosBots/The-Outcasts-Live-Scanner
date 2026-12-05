@@ -62,14 +62,11 @@ class ScreenCaptureService : Service() {
         private val LEVEL_PATTERN = Regex("(?i)\\b(?:lvl|level)\\.?\\s*\\d+\\b")
         private val NON_PLAYER_TAG_WORDS = setOf(
             "report", "friend", "friends", "gift", "party", "full",
-            "close", "level", "unknown", "add", "list", "scan"
+            "close", "level", "unknown", "add", "list", "scan", "tag"
         )
         private const val DEFAULT_OCR_LANGUAGE = "eng"
-        private val SUPPORTED_OCR_LANGUAGES = setOf(
-            "eng",
-            "rus",
-            "ara"
-        )
+        // The live scanner intentionally uses English OCR only.
+        private val SUPPORTED_OCR_LANGUAGES = setOf("eng")
     }
 
     private var mediaProjection: MediaProjection? = null
@@ -680,33 +677,57 @@ class ScreenCaptureService : Service() {
         val lines = ocrText.lines().map { it.trim() }.filter { it.isNotBlank() }
         if (lines.isEmpty()) return null
 
-        // The tag is the priority. The player name can be up to 12 characters.
-        // A level label is useful as a positional clue when OCR reads it, but
-        // it is NOT required for a tag to be accepted.
-        val tagToken = Regex("(?i)(?<![a-z0-9])[a-z0-9]{4,6}(?![a-z0-9])")
+        // A level is a positional clue, not a requirement for a valid tag.
+        // Some game layouts/Tesseract passes return the level and tag on
+        // separate lines, so check the level row and the next two OCR lines.
+        val levelPattern = Regex("""(?i)\b(?:lvl|level)\.?\s*\d+\b""")
         val levelThenTag = Regex(
-            "(?i)\\b(?:lvl|level)\\.?\\s*\\d+\\s*[:|,;._-]?\\s*([a-z0-9]{4,6})\\b"
+            """(?i)\b(?:lvl|level)\.?\s*\d+\s*[:|,;._-]?\s*([a-z0-9]{4,6})\b"""
+        )
+        val standaloneTag = Regex(
+            """(?i)^\s*(?:tag\s*[:#-]?\s*)?([a-z0-9]{4,6})\s*$"""
         )
 
-        // Best case: the card row is read as "Lvl 801 d5qu5".
-        // Accept the tag after the level, but do not depend on the level elsewhere.
         for (index in lines.indices) {
-            val match = levelThenTag.find(lines[index])
-            if (match != null) {
-                val tag = match.groupValues[1].lowercase(Locale.ROOT)
+            val sameLineMatch = levelThenTag.find(lines[index])
+            if (sameLineMatch != null) {
+                val tag = sameLineMatch.groupValues[1].lowercase(Locale.ROOT)
+                if (tag !in NON_PLAYER_TAG_WORDS) {
+                    val name = findPlayerName(lines, index)
+                    Log.i(TAG, "Player-card tag found on level row: tag=$tag; name=$name")
+                    return tag to name
+                }
+            }
+
+            if (!levelPattern.containsMatchIn(lines[index])) continue
+
+            // Tesseract can split a visually adjacent level/tag row into
+            // separate lines, e.g. "Lvl 4464" followed by "ltxjq".
+            // Only accept a clean, standalone 4–6 character token here so
+            // nearby buttons and descriptive text are not treated as tags.
+            val lastNearbyLine = minOf(index + 2, lines.lastIndex)
+            for (nearbyIndex in (index + 1)..lastNearbyLine) {
+                val separateLineMatch = standaloneTag.matchEntire(lines[nearbyIndex])
+                if (separateLineMatch == null) continue
+
+                val tag = separateLineMatch.groupValues[1].lowercase(Locale.ROOT)
                 if (tag in NON_PLAYER_TAG_WORDS) continue
+
                 val name = findPlayerName(lines, index)
-                Log.i(TAG, "Player-card tag found: tag=$tag; name=$name")
+                Log.i(
+                    TAG,
+                    "Player-card tag found below level row: tag=$tag; name=$name; " +
+                        "levelLine='${lines[index]}'; tagLine='${lines[nearbyIndex]}'"
+                )
                 return tag to name
             }
         }
 
-        // The profile cards shown by the user consistently display the tag
-        // on the same row as "Lvl <number>". Do not guess tags from unrelated
-        // nearby words: buttons such as REPORT, FRIEND, GIFT and PARTY can
-        // otherwise be mistaken for player tags.
-
-        Log.d(TAG, "No 4-6 character player tag found. OCR lines: ${lines.take(18).joinToString(" | ")}")
+        Log.d(
+            TAG,
+            "No 4–6 character player tag found beside a level row. " +
+                "OCR lines: ${lines.take(18).joinToString(" | ")}"
+        )
         return null
     }
 
