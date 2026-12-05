@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - customer-subscription-setup
 
 jobs:
   build:
