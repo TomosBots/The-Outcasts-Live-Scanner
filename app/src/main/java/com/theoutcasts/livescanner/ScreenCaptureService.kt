@@ -309,13 +309,14 @@ class ScreenCaptureService : Service() {
             val recognisedText = api.getUTF8Text().orEmpty()
             Log.d(TAG, "OCR frame ${ocrBitmap.width}x${ocrBitmap.height}; recognised ${recognisedText.length} characters:\n$recognisedText")
 
+            // First inspect the full cropped player panel. If the tag is not
+            // found there, run a dedicated OCR pass over the level/tag row.
+            // This avoids asking Tesseract to interpret the avatar, name,
+            // buttons and background at the same time.
             val detected = findProfileDetails(recognisedText)
+                ?: findTagInFocusedLevelStrip(bitmap, api)
+
             if (detected != null) {
-                // The main OCR pass prioritises the level/tag row. If it reads
-                // the tag but misses the name, run a second OCR pass over the
-                // narrow name strip of the same profile card. This keeps the
-                // reliable tag path unchanged while giving the name larger,
-                // less cluttered text to recognise.
                 val playerName = detected.second
                     ?: findPlayerNameInFocusedStrip(bitmap, api)
                 recordCandidate(detected.first, playerName, bitmap)
@@ -670,6 +671,47 @@ class ScreenCaptureService : Service() {
             try { api.clear() } catch (_: Exception) { }
             prepared?.let { if (!it.isRecycled) it.recycle() }
             nameCrop?.let { if (!it.isRecycled && it !== source) it.recycle() }
+        }
+    }
+
+    /**
+     * Performs a second OCR pass over the level/tag row only.
+     * The supplied player-card image places this row in the middle-lower
+     * section of the cropped profile panel.
+     */
+    private fun findTagInFocusedLevelStrip(
+        source: Bitmap,
+        api: TessBaseAPI
+    ): Pair<String, String?>? {
+        var rowCrop: Bitmap? = null
+        var prepared: Bitmap? = null
+        try {
+            val left = (source.width * 0.20f).toInt().coerceIn(0, source.width - 1)
+            val right = (source.width * 0.80f).toInt().coerceIn(left + 1, source.width)
+            val top = (source.height * 0.50f).toInt().coerceIn(0, source.height - 1)
+            val bottom = (source.height * 0.66f).toInt().coerceIn(top + 1, source.height)
+
+            rowCrop = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
+            prepared = prepareOcrBitmap(rowCrop)
+
+            api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_SINGLE_LINE)
+            api.setImage(prepared)
+            val rowText = api.getUTF8Text().orEmpty()
+            Log.d(TAG, "Focused level/tag OCR: $rowText")
+
+            val result = findProfileDetails(rowText)
+            if (result != null) {
+                Log.i(TAG, "Focused level/tag row detected tag=${result.first}")
+            }
+            return result
+        } catch (e: Exception) {
+            Log.w(TAG, "Focused level/tag OCR failed", e)
+            return null
+        } finally {
+            api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_AUTO)
+            try { api.clear() } catch (_: Exception) { }
+            prepared?.let { if (!it.isRecycled) it.recycle() }
+            rowCrop?.let { if (!it.isRecycled && it !== source) it.recycle() }
         }
     }
 
