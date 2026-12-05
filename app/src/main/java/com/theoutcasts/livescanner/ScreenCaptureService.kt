@@ -309,10 +309,8 @@ class ScreenCaptureService : Service() {
             val recognisedText = api.getUTF8Text().orEmpty()
             Log.d(TAG, "OCR frame ${ocrBitmap.width}x${ocrBitmap.height}; recognised ${recognisedText.length} characters:\n$recognisedText")
 
-            // First inspect the full cropped player panel. If the tag is not
-            // found there, run a dedicated OCR pass over the level/tag row.
-            // This avoids asking Tesseract to interpret the avatar, name,
-            // buttons and background at the same time.
+            // Try the full player panel first, then scan only the level/tag row.
+            // The focused crop adapts to portrait and landscape game layouts.
             val detected = findProfileDetails(recognisedText)
                 ?: findTagInFocusedLevelStrip(bitmap, api)
 
@@ -321,7 +319,6 @@ class ScreenCaptureService : Service() {
                     ?: findPlayerNameInFocusedStrip(bitmap, api)
                 recordCandidate(detected.first, playerName, bitmap)
             } else {
-                // A transition frame should not erase a candidate seen in the previous frame.
                 reportOcrNoMatch(recognisedText)
             }
         } catch (e: Exception) {
@@ -675,9 +672,12 @@ class ScreenCaptureService : Service() {
     }
 
     /**
-     * Performs a second OCR pass over the level/tag row only.
-     * The supplied player-card image places this row in the middle-lower
-     * section of the cropped profile panel.
+     * Runs OCR over the level/tag row only.
+     *
+     * The game places this row at different vertical positions depending on
+     * orientation. In the supplied landscape capture it is around 31% down
+     * the cropped profile panel; in the earlier portrait capture it is around
+     * 56% down. Choose the crop from the actual cropped panel aspect ratio.
      */
     private fun findTagInFocusedLevelStrip(
         source: Bitmap,
@@ -688,8 +688,12 @@ class ScreenCaptureService : Service() {
         try {
             val left = (source.width * 0.20f).toInt().coerceIn(0, source.width - 1)
             val right = (source.width * 0.80f).toInt().coerceIn(left + 1, source.width)
-            val top = (source.height * 0.50f).toInt().coerceIn(0, source.height - 1)
-            val bottom = (source.height * 0.66f).toInt().coerceIn(top + 1, source.height)
+
+            val isLandscapePanel = source.width.toFloat() / source.height.toFloat() >= 1.25f
+            val topFraction = if (isLandscapePanel) 0.27f else 0.50f
+            val bottomFraction = if (isLandscapePanel) 0.40f else 0.66f
+            val top = (source.height * topFraction).toInt().coerceIn(0, source.height - 1)
+            val bottom = (source.height * bottomFraction).toInt().coerceIn(top + 1, source.height)
 
             rowCrop = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
             prepared = prepareOcrBitmap(rowCrop)
@@ -697,7 +701,10 @@ class ScreenCaptureService : Service() {
             api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_SINGLE_LINE)
             api.setImage(prepared)
             val rowText = api.getUTF8Text().orEmpty()
-            Log.d(TAG, "Focused level/tag OCR: $rowText")
+            Log.d(
+                TAG,
+                "Focused level/tag OCR (${if (isLandscapePanel) "landscape" else "portrait"}): $rowText"
+            )
 
             val result = findProfileDetails(rowText)
             if (result != null) {
