@@ -478,19 +478,28 @@ class ScreenCaptureService : Service() {
                 val status = response.optString("status", "UNKNOWN")
                 val discordSent = response.optBoolean("discordAlertSent", false)
                 val masterlistChecked = response.optBoolean("masterlistChecked", false)
+                val personalListMatch = response.optBoolean("personalListMatch", false)
+                val masterlistMatch = response.optBoolean("masterlistMatch", false)
                 val plan = response.optString("plan", "basic").uppercase()
 
                 if (status == "SCAMMER_MATCH") {
-                    showScammerNotification(tag, playerName)
-                    val suffix = if (discordSent) "Discord alert sent." else "Phone alert shown; Discord alert may not have sent."
-                    sendStatus("🚨 SCAMMER MATCH: $tag\n$suffix Verify the visible tag before taking action.")
-                } else {
-                    val detail = if (masterlistChecked) {
-                        "No scammer-masterlist match."
-                    } else {
-                        "Masterlist search is a Premium feature."
+                    val source = when {
+                        personalListMatch && masterlistMatch -> "YOUR PERSONAL LIST AND THE OUTCASTS MASTERLIST"
+                        personalListMatch -> "YOUR PERSONAL SCAMMER LIST"
+                        masterlistMatch -> "THE OUTCASTS MASTERLIST"
+                        else -> "A SCAMMER LIST"
                     }
-                    sendStatus("Player: ${playerName ?: "Name not detected"}\nTag $tag checked: $status ($plan). $detail")
+                    showScammerNotification(tag, playerName, source)
+                    val suffix = if (discordSent) "Discord alert sent." else "Phone alert shown; Discord alert may not have sent."
+                    sendStatus("🚨 SCAMMER MATCH: $tag\nMatched: $source\n$suffix Verify the visible tag before taking action.")
+                } else {
+                    val personalDetail = "No match in your personal list."
+                    val masterlistDetail = if (masterlistChecked) {
+                        "No match in The Outcasts masterlist."
+                    } else {
+                        "The Outcasts masterlist search is a Premium feature."
+                    }
+                    sendStatus("Player: ${playerName ?: "Name not detected"}\nTag $tag checked: $status ($plan). $personalDetail $masterlistDetail")
                 }
                 Log.i(TAG, "API result for $tag: $status; discordAlertSent=$discordSent")
             } catch (e: Exception) {
@@ -502,15 +511,15 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun showScammerNotification(tag: String, playerName: String?) {
+    private fun showScammerNotification(tag: String, playerName: String?, source: String) {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val notification = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
             .setContentTitle("🚨 SCAMMER TAG MATCH")
-            .setContentText("${playerName ?: "Player name unknown"} — $tag matches the masterlist.")
+            .setContentText("${playerName ?: "Player name unknown"} — $tag matched $source.")
             .setStyle(
                 NotificationCompat.BigTextStyle().bigText(
-                    "Player: ${playerName ?: "Name not detected"}\\nTag: $tag exactly matches The Outcasts scammer masterlist. Verify the visible tag before taking any moderation action."
+                    "Player: ${playerName ?: "Name not detected"}\\nTag: $tag\\nMatch source: $source. Verify the visible tag before taking any moderation action."
                 )
             )
             .setPriority(NotificationCompat.PRIORITY_MAX)
