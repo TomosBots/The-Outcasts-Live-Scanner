@@ -13,6 +13,7 @@ import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.net.Uri
 import android.view.Gravity
 import android.view.inputmethod.InputMethodManager
 import android.widget.AdapterView
@@ -51,6 +52,21 @@ class MainActivity : AppCompatActivity() {
     private lateinit var emailInput: EditText
     private lateinit var passwordInput: EditText
     private lateinit var accountText: TextView
+    private lateinit var discordCard: LinearLayout
+    private lateinit var discordStatusText: TextView
+    private lateinit var discordGuildSpinner: Spinner
+    private lateinit var discordChannelSpinner: Spinner
+    private lateinit var discordInviteButton: Button
+    private var discordGuilds: List<DiscordOption> = emptyList()
+    private var discordChannels: List<DiscordOption> = emptyList()
+    private var selectedDiscordGuildId: String? = null
+    private var selectedDiscordChannelId: String? = null
+    private var savedDiscordGuildId: String? = null
+    private var savedDiscordChannelId: String? = null
+    private var discordBotInviteUrl: String? = null
+    private var updatingGuildSpinner = false
+
+    private data class DiscordOption(val id: String, val name: String)
     private val networkExecutor = Executors.newSingleThreadExecutor()
     private lateinit var projectionManager: MediaProjectionManager
     private var receiverRegistered = false
@@ -217,7 +233,71 @@ class MainActivity : AppCompatActivity() {
         logoutButton.setOnClickListener { signOutCustomer() }
         accountCard.addView(logoutButton, buttonParams())
         page.addView(accountCard, sectionParams())
+
+        // Premium-only Discord scammer alert configuration.
+        discordCard = card()
+        discordCard.addView(sectionLabel("DISCORD SCAMMER ALERTS"))
+        discordCard.addView(bodyText(
+            "Premium customers can connect Discord, choose one server they manage and select one channel for live scammer alerts.",
+            13f
+        ))
+        discordStatusText = bodyText("Checking your account…", 13f)
+        discordCard.addView(discordStatusText)
+
+        val connectDiscordButton = actionButton("CONNECT DISCORD", Color.rgb(91, 65, 145), Color.WHITE)
+        connectDiscordButton.setOnClickListener { startDiscordConnection() }
+        discordCard.addView(connectDiscordButton, buttonParams())
+
+        val loadServersButton = actionButton("I HAVE AUTHORISED — LOAD SERVERS", Color.rgb(48, 43, 62), Color.WHITE)
+        loadServersButton.setOnClickListener { loadDiscordGuilds() }
+        discordCard.addView(loadServersButton, buttonParams())
+
+        discordGuildSpinner = Spinner(this)
+        discordCard.addView(discordGuildSpinner, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(12) })
+
+        discordChannelSpinner = Spinner(this)
+        discordCard.addView(discordChannelSpinner, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(8) })
+
+        discordInviteButton = actionButton("ADD SCANNER BOT TO MY SERVER", Color.rgb(48, 43, 62), Color.WHITE)
+        discordInviteButton.visibility = android.view.View.GONE
+        discordInviteButton.setOnClickListener {
+            val invite = discordBotInviteUrl
+            if (!invite.isNullOrBlank()) {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(invite)))
+            }
+        }
+        discordCard.addView(discordInviteButton, buttonParams())
+
+        val saveDiscordButton = actionButton("SAVE DISCORD ALERT CHANNEL", Color.rgb(126, 86, 196), Color.WHITE)
+        saveDiscordButton.setOnClickListener { saveDiscordSettings() }
+        discordCard.addView(saveDiscordButton, buttonParams())
+
+        discordCard.visibility = android.view.View.GONE
+        page.addView(discordCard, sectionParams())
         refreshSavedAccountStatus()
+
+        discordGuildSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: AdapterView<*>?) {
+                selectedDiscordGuildId = null
+            }
+            override fun onItemSelected(parent: AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
+                if (updatingGuildSpinner) return
+                val chosen = discordGuilds.getOrNull(position) ?: return
+                if (selectedDiscordGuildId != chosen.id) {
+                    selectedDiscordGuildId = chosen.id
+                    selectedDiscordChannelId = null
+                    loadDiscordChannels(chosen.id)
+                }
+            }
+        }
+        discordChannelSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: AdapterView<*>?) {
+                selectedDiscordChannelId = null
+            }
+            override fun onItemSelected(parent: AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
+                selectedDiscordChannelId = discordChannels.getOrNull(position)?.id
+            }
+        }
 
         // This scanner uses English OCR only.
         val languageCard = card()
@@ -387,6 +467,7 @@ class MainActivity : AppCompatActivity() {
         val token = ScannerSessionStore.getToken(this)
         if (token.isNullOrBlank()) {
             accountText.text = "Not signed in."
+            discordCard.visibility = android.view.View.GONE
             return
         }
         networkExecutor.execute {
@@ -411,9 +492,16 @@ class MainActivity : AppCompatActivity() {
                 val plan = subscription.optString("plan", "").uppercase()
                 val status = subscription.optString("status", "").lowercase()
                 runOnUiThread {
-                    accountText.text = if (status == "active" && plan in listOf("BASIC", "PREMIUM"))
+                    val active = status == "active" && plan in listOf("BASIC", "PREMIUM")
+                    accountText.text = if (active)
                         "Signed in • $plan subscription active"
                     else "Signed in • No active scanner package. Choose a plan on the customer portal to unlock scanning."
+                    discordCard.visibility = if (active) android.view.View.VISIBLE else android.view.View.GONE
+                    if (active && plan == "PREMIUM") {
+                        discordStatusText.text = "Premium active • Discord alerts are available."
+                    } else if (active) {
+                        discordStatusText.text = "Discord scammer alerts are available on Premium only."
+                    }
                 }
             } catch (e: Exception) {
                 runOnUiThread { accountText.text = "Signed in, but subscription status could not be checked." }
@@ -464,6 +552,197 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun discordApiRequest(path: String, method: String = "GET", body: JSONObject? = null): Pair<Int, JSONObject> {
+        val token = ScannerSessionStore.getToken(this) ?: throw IllegalStateException("Please sign in first.")
+        var connection: HttpURLConnection? = null
+        try {
+            connection = (URL("$API_BASE_URL$path").openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = 15000
+                readTimeout = 15000
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("x-device-id", deviceId())
+                setRequestProperty("Accept", "application/json")
+                if (body != null) {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+            }
+            if (body != null) {
+                connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            }
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val payload = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            return Pair(code, if (payload.isNotBlank() && payload.trimStart().startsWith("{")) JSONObject(payload) else JSONObject())
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private fun startDiscordConnection() {
+        if (ScannerSessionStore.getToken(this).isNullOrBlank()) {
+            discordStatusText.text = "Please sign in to your scanner account first."
+            return
+        }
+        discordStatusText.text = "Opening secure Discord authorisation…"
+        networkExecutor.execute {
+            try {
+                val (code, result) = discordApiRequest("/api/customer/discord/connect")
+                if (code !in 200..299) {
+                    val error = result.optString("error", "discord_connect_failed")
+                    runOnUiThread { discordStatusText.text = "Could not connect Discord: $error" }
+                    return@execute
+                }
+                val authUrl = result.optString("authorizationUrl", "")
+                if (authUrl.isBlank()) {
+                    runOnUiThread { discordStatusText.text = "Discord did not return an authorisation link." }
+                    return@execute
+                }
+                runOnUiThread {
+                    discordStatusText.text = "Authorise The Outcasts Live Scanner in Discord, then return here and load your servers."
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)))
+                }
+            } catch (e: Exception) {
+                runOnUiThread { discordStatusText.text = "Discord connection failed: ${e.message ?: "network error"}" }
+            }
+        }
+    }
+
+    private fun loadDiscordGuilds() {
+        discordStatusText.text = "Loading your authorised Discord servers…"
+        networkExecutor.execute {
+            try {
+                val (settingsCode, settings) = discordApiRequest("/api/customer/discord/settings")
+                if (settingsCode == 403) {
+                    runOnUiThread { discordStatusText.text = "Discord scammer alerts require an active Premium subscription." }
+                    return@execute
+                }
+                val (code, result) = discordApiRequest("/api/customer/discord/guilds")
+                if (code !in 200..299) {
+                    val error = result.optString("error", "discord_guild_list_failed")
+                    runOnUiThread {
+                        discordStatusText.text = if (error == "discord_authorization_required" || code == 409)
+                            "Connect Discord first, complete authorisation, then tap LOAD SERVERS."
+                        else "Could not load servers: $error"
+                    }
+                    return@execute
+                }
+                val array = result.optJSONArray("guilds")
+                val found = mutableListOf<DiscordOption>()
+                if (array != null) {
+                    for (i in 0 until array.length()) {
+                        val item = array.optJSONObject(i) ?: continue
+                        found.add(DiscordOption(item.optString("id"), item.optString("name")))
+                    }
+                }
+                savedDiscordGuildId = settings.optString("guildId").takeIf { it.isNotBlank() && it != "null" }
+                savedDiscordChannelId = settings.optString("channelId").takeIf { it.isNotBlank() && it != "null" }
+                discordBotInviteUrl = result.optString("botInviteUrl").takeIf { it.isNotBlank() }
+                val needsInvite = result.optBoolean("botInviteRequired", false)
+                runOnUiThread {
+                    discordGuilds = found
+                    updatingGuildSpinner = true
+                    val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, found.map { it.name }.ifEmpty { listOf("No available servers yet") })
+                    adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+                    discordGuildSpinner.adapter = adapter
+                    val savedIndex = found.indexOfFirst { it.id == savedDiscordGuildId }
+                    if (savedIndex >= 0) discordGuildSpinner.setSelection(savedIndex)
+                    selectedDiscordGuildId = null
+                    updatingGuildSpinner = false
+                    discordInviteButton.visibility = if (needsInvite) android.view.View.VISIBLE else android.view.View.GONE
+                    discordStatusText.text = when {
+                        found.isNotEmpty() -> "Discord connected. Choose a server, then choose an alert channel."
+                        needsInvite -> "Discord account authorised. Add the Scanner bot to a server you manage, then tap LOAD SERVERS again."
+                        else -> "No eligible servers found. Check that your Discord account manages a server."
+                    }
+                    if (savedIndex >= 0) {
+                        selectedDiscordGuildId = found[savedIndex].id
+                        loadDiscordChannels(found[savedIndex].id)
+                    } else if (found.isNotEmpty()) {
+                        selectedDiscordGuildId = found[0].id
+                        loadDiscordChannels(found[0].id)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { discordStatusText.text = "Could not load Discord servers: ${e.message ?: "network error"}" }
+            }
+        }
+    }
+
+    private fun loadDiscordChannels(guildId: String) {
+        discordStatusText.text = "Loading channels…"
+        networkExecutor.execute {
+            try {
+                val (code, result) = discordApiRequest("/api/customer/discord/channels?guildId=$guildId")
+                if (code !in 200..299) {
+                    val error = result.optString("error", "discord_channel_list_failed")
+                    runOnUiThread {
+                        discordStatusText.text = when (error) {
+                            "add_scanner_bot_to_guild" -> "Add the Scanner bot to this server, then reload servers."
+                            else -> "Could not load channels: $error"
+                        }
+                    }
+                    return@execute
+                }
+                val array = result.optJSONArray("channels")
+                val found = mutableListOf<DiscordOption>()
+                if (array != null) {
+                    for (i in 0 until array.length()) {
+                        val item = array.optJSONObject(i) ?: continue
+                        found.add(DiscordOption(item.optString("id"), "#${item.optString("name")}"))
+                    }
+                }
+                runOnUiThread {
+                    discordChannels = found
+                    val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, found.map { it.name }.ifEmpty { listOf("No permitted text channels") })
+                    adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+                    discordChannelSpinner.adapter = adapter
+                    val savedIndex = found.indexOfFirst { it.id == savedDiscordChannelId }
+                    if (savedIndex >= 0) discordChannelSpinner.setSelection(savedIndex)
+                    selectedDiscordChannelId = found.getOrNull(if (savedIndex >= 0) savedIndex else 0)?.id
+                    if (found.isEmpty()) discordStatusText.text = "The Scanner bot needs View Channel, Send Messages and Embed Links permissions in a text channel."
+                    else discordStatusText.text = "Choose one channel and tap SAVE DISCORD ALERT CHANNEL."
+                }
+            } catch (e: Exception) {
+                runOnUiThread { discordStatusText.text = "Could not load Discord channels: ${e.message ?: "network error"}" }
+            }
+        }
+    }
+
+    private fun saveDiscordSettings() {
+        val guildId = selectedDiscordGuildId
+        val channelId = selectedDiscordChannelId
+        if (guildId.isNullOrBlank() || channelId.isNullOrBlank()) {
+            discordStatusText.text = "Choose an available server and text channel first."
+            return
+        }
+        discordStatusText.text = "Saving your Discord alert channel…"
+        networkExecutor.execute {
+            try {
+                val body = JSONObject().put("guildId", guildId).put("channelId", channelId)
+                val (code, result) = discordApiRequest("/api/customer/discord/settings", "PUT", body)
+                runOnUiThread {
+                    if (code in 200..299 && result.optBoolean("saved")) {
+                        savedDiscordGuildId = guildId
+                        savedDiscordChannelId = channelId
+                        discordStatusText.text = "Discord scammer alerts are set up successfully. ❤️"
+                    } else {
+                        val error = result.optString("error", "discord_settings_save_failed")
+                        discordStatusText.text = when (error) {
+                            "add_scanner_bot_to_guild" -> "Add the Scanner bot to this server, then try again."
+                            "guild_not_authorized_reconnect_discord" -> "Your Discord authorisation expired. Connect Discord again."
+                            "channel_unavailable_or_missing_permissions" -> "The Scanner bot needs View Channel, Send Messages and Embed Links permissions."
+                            else -> "Could not save Discord settings: $error"
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { discordStatusText.text = "Could not save Discord settings: ${e.message ?: "network error"}" }
+            }
+        }
+    }
+
     private fun signOutCustomer() {
         val token = ScannerSessionStore.getToken(this)
         if (token.isNullOrBlank()) {
@@ -491,6 +770,7 @@ class MainActivity : AppCompatActivity() {
                     } catch (_: Exception) { }
                     ScannerSessionStore.clearToken(this@MainActivity)
                     accountText.text = "Signed out."
+                    discordCard.visibility = android.view.View.GONE
                     statusText.text = "Scanner stopped. Sign in with an active customer account to continue."
                 }
             }
