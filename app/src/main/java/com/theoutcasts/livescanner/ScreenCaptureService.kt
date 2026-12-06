@@ -309,16 +309,18 @@ class ScreenCaptureService : Service() {
             val recognisedText = api.getUTF8Text().orEmpty()
             Log.d(TAG, "OCR frame ${ocrBitmap.width}x${ocrBitmap.height}; recognised ${recognisedText.length} characters:\n$recognisedText")
 
-            // Try the full player panel first, then scan only the level/tag row.
-            // The focused crop adapts to portrait and landscape game layouts.
             val detected = findProfileDetails(recognisedText)
-                ?: findTagInFocusedLevelStrip(bitmap, api)
-
             if (detected != null) {
+                // The main OCR pass prioritises the level/tag row. If it reads
+                // the tag but misses the name, run a second OCR pass over the
+                // narrow name strip of the same profile card. This keeps the
+                // reliable tag path unchanged while giving the name larger,
+                // less cluttered text to recognise.
                 val playerName = detected.second
                     ?: findPlayerNameInFocusedStrip(bitmap, api)
                 recordCandidate(detected.first, playerName, bitmap)
             } else {
+                // A transition frame should not erase a candidate seen in the previous frame.
                 reportOcrNoMatch(recognisedText)
             }
         } catch (e: Exception) {
@@ -466,20 +468,36 @@ class ScreenCaptureService : Service() {
                 val response = JSONObject(responseText)
                 val status = response.optString("status", "UNKNOWN")
                 val discordSent = response.optBoolean("discordAlertSent", false)
+                val alert = response.optBoolean("alert", false)
                 val masterlistChecked = response.optBoolean("masterlistChecked", false)
+                val personalListMatch = response.optBoolean("personalListMatch", false)
                 val plan = response.optString("plan", "basic").uppercase()
 
-                if (status == "SCAMMER_MATCH") {
-                    showScammerNotification(tag, playerName)
-                    val suffix = if (discordSent) "Discord alert sent." else "Phone alert shown; Discord alert may not have sent."
-                    sendStatus("🚨 SCAMMER MATCH: $tag\n$suffix Verify the visible tag before taking action.")
-                } else {
-                    val detail = if (masterlistChecked) {
-                        "No scammer-masterlist match."
-                    } else {
-                        "Masterlist search is a Premium feature."
+                when (status) {
+                    "POSITIVE", "SCAMMER_MATCH" -> {
+                        if (alert) {
+                            showScammerNotification(tag, playerName)
+                            val suffix = if (discordSent) "Phone and Discord alerts sent." else "Phone alert shown; Discord alert may not have sent."
+                            sendStatus("🚨 POSITIVE — SCAMMER MATCH: $tag\n$suffix Verify the visible tag before taking action.")
+                        } else {
+                            sendStatus("🚨 POSITIVE — PRIVATE LIST MATCH: $tag\nMatched your personal scammer list. Premium is required for phone and Discord scammer alerts.")
+                        }
                     }
-                    sendStatus("Player: ${playerName ?: "Name not detected"}\nTag $tag checked: $status ($plan). $detail")
+                    "NEGATIVE" -> {
+                        val detail = if (masterlistChecked) {
+                            "No match in your personal list or The Outcasts masterlist."
+                        } else {
+                            "No match in your personal list. The Outcasts masterlist is a Premium feature."
+                        }
+                        sendStatus("✅ NEGATIVE — ${playerName ?: "Name not detected"} ($tag)\n$detail")
+                    }
+                    "APPROVED", "PENDING" -> {
+                        sendStatus("Player: ${playerName ?: "Name not detected"}\nTag $tag checked: $status ($plan). This tag has a registration record.")
+                    }
+                    else -> {
+                        val detail = if (personalListMatch) "Private-list match was reported." else "The tag could not be given a confirmed result. Check the player card and scan again."
+                        sendStatus("❔ UNKNOWN — ${playerName ?: "Name not detected"} ($tag)\n$detail")
+                    }
                 }
                 Log.i(TAG, "API result for $tag: $status; discordAlertSent=$discordSent")
             } catch (e: Exception) {
@@ -668,57 +686,6 @@ class ScreenCaptureService : Service() {
             try { api.clear() } catch (_: Exception) { }
             prepared?.let { if (!it.isRecycled) it.recycle() }
             nameCrop?.let { if (!it.isRecycled && it !== source) it.recycle() }
-        }
-    }
-
-    /**
-     * Runs OCR over the level/tag row only.
-     *
-     * The game places this row at different vertical positions depending on
-     * orientation. In the supplied landscape capture it is around 31% down
-     * the cropped profile panel; in the earlier portrait capture it is around
-     * 56% down. Choose the crop from the actual cropped panel aspect ratio.
-     */
-    private fun findTagInFocusedLevelStrip(
-        source: Bitmap,
-        api: TessBaseAPI
-    ): Pair<String, String?>? {
-        var rowCrop: Bitmap? = null
-        var prepared: Bitmap? = null
-        try {
-            val left = (source.width * 0.20f).toInt().coerceIn(0, source.width - 1)
-            val right = (source.width * 0.80f).toInt().coerceIn(left + 1, source.width)
-
-            val isLandscapePanel = source.width.toFloat() / source.height.toFloat() >= 1.25f
-            val topFraction = if (isLandscapePanel) 0.27f else 0.50f
-            val bottomFraction = if (isLandscapePanel) 0.40f else 0.66f
-            val top = (source.height * topFraction).toInt().coerceIn(0, source.height - 1)
-            val bottom = (source.height * bottomFraction).toInt().coerceIn(top + 1, source.height)
-
-            rowCrop = Bitmap.createBitmap(source, left, top, right - left, bottom - top)
-            prepared = prepareOcrBitmap(rowCrop)
-
-            api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_SINGLE_LINE)
-            api.setImage(prepared)
-            val rowText = api.getUTF8Text().orEmpty()
-            Log.d(
-                TAG,
-                "Focused level/tag OCR (${if (isLandscapePanel) "landscape" else "portrait"}): $rowText"
-            )
-
-            val result = findProfileDetails(rowText)
-            if (result != null) {
-                Log.i(TAG, "Focused level/tag row detected tag=${result.first}")
-            }
-            return result
-        } catch (e: Exception) {
-            Log.w(TAG, "Focused level/tag OCR failed", e)
-            return null
-        } finally {
-            api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_AUTO)
-            try { api.clear() } catch (_: Exception) { }
-            prepared?.let { if (!it.isRecycled) it.recycle() }
-            rowCrop?.let { if (!it.isRecycled && it !== source) it.recycle() }
         }
     }
 
