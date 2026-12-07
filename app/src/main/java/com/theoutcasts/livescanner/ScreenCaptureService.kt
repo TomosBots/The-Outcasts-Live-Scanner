@@ -475,13 +475,14 @@ class ScreenCaptureService : Service() {
 
                 when (status) {
                     "POSITIVE", "SCAMMER_MATCH" -> {
-                        if (alert) {
-                            showScammerNotification(tag, playerName)
-                            val suffix = if (discordSent) "Phone and Discord alerts sent." else "Phone alert shown; Discord alert may not have sent."
-                            sendStatus("🚨 POSITIVE — SCAMMER MATCH: $tag\n$suffix Verify the visible tag before taking action.")
-                        } else {
-                            sendStatus("🚨 POSITIVE — PRIVATE LIST MATCH: $tag\nMatched your personal scammer list. Premium is required for phone and Discord scammer alerts.")
+                        if (alert) showScammerNotification(tag, playerName)
+                        val method = response.optString("notificationMethod", if (alert) "phone" else "discord")
+                        val suffix = when (method) {
+                            "both" -> if (discordSent) "Phone and Discord alerts sent." else "Phone alert shown; Discord delivery was unsuccessful."
+                            "discord" -> if (discordSent) "Discord alert sent." else "Discord alert could not be delivered. Check your connected server and channel."
+                            else -> "Phone notification shown."
                         }
+                        sendStatus("🚨 POSITIVE — SCAMMER MATCH: $tag\n$suffix Verify the visible tag before taking action.")
                     }
                     "NEGATIVE" -> {
                         val detail = if (masterlistChecked) {
@@ -514,7 +515,7 @@ class ScreenCaptureService : Service() {
         val notification = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
             .setContentTitle("🚨 SCAMMER TAG MATCH")
-            .setContentText("${playerName ?: "Player name unknown"} — $tag matches the masterlist.")
+            .setContentText("${playerName ?: "Player name unknown"} — $tag matches a scammer list.")
             .setStyle(
                 NotificationCompat.BigTextStyle().bigText(
                     "Player: ${playerName ?: "Name not detected"}\\nTag: $tag exactly matches The Outcasts scammer masterlist. Verify the visible tag before taking any moderation action."
