@@ -1,5 +1,6 @@
 package com.theoutcasts.livescanner
 
+import android.util.Log
 import android.Manifest
 import android.app.Activity
 import android.content.BroadcastReceiver
