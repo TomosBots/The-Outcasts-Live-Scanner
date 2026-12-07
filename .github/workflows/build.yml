@@ -26,24 +26,19 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      # Start with a clean folder so old script models cannot be packaged.
-      # Only the three language models used by the app are downloaded.
       - name: Download required Tesseract language data
         shell: bash
         run: |
           set -euo pipefail
           BASE_URL="https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main"
           DATA_DIR="app/src/main/assets/tessdata"
-
           rm -rf "$DATA_DIR"
           mkdir -p "$DATA_DIR"
-
           for model in eng rus ara; do
             destination="$DATA_DIR/${model}.traineddata"
             echo "Downloading ${model}.traineddata"
             curl --fail --location --retry 3 --retry-delay 2 \
-              "$BASE_URL/${model}.traineddata" \
-              --output "$destination"
+              "$BASE_URL/${model}.traineddata" --output "$destination"
             test -s "$destination"
           done
 
@@ -52,7 +47,6 @@ jobs:
         run: |
           set -euo pipefail
           DATA_DIR="app/src/main/assets/tessdata"
-
           for model in eng rus ara; do
             file="$DATA_DIR/${model}.traineddata"
             test -s "$file"
@@ -67,7 +61,6 @@ jobs:
               exit 1
             fi
           done
-
           actual_count=$(find "$DATA_DIR" -type f -name '*.traineddata' | wc -l)
           if [ "$actual_count" -ne 3 ]; then
             echo "::error::Expected exactly 3 traineddata files, found $actual_count."
@@ -75,21 +68,40 @@ jobs:
             exit 1
           fi
 
-      - name: Build APK
-        run: gradle assembleDebug
+      - name: Decode permanent Android signing key
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "::error::Missing GitHub Secret ANDROID_KEYSTORE_BASE64."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/android-signing"
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/android-signing/outcasts-release.jks"
+          test -s "$RUNNER_TEMP/android-signing/outcasts-release.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/android-signing/outcasts-release.jks" >> "$GITHUB_ENV"
+
+      - name: Build signed release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle assembleRelease
 
       - name: Verify APK archive
         shell: bash
         run: |
           set -euo pipefail
-          APK="app/build/outputs/apk/debug/app-debug.apk"
+          APK="app/build/outputs/apk/release/app-release.apk"
           test -s "$APK"
           ls -lh "$APK"
           unzip -t "$APK"
 
-      - name: Upload APK
+      - name: Upload signed APK
         uses: actions/upload-artifact@v4
         with:
-          name: outcasts-live-scanner
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: outcasts-live-scanner-release
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
