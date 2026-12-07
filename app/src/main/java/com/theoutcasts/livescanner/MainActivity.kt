@@ -54,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var accountText: TextView
     private lateinit var discordCard: LinearLayout
     private lateinit var discordStatusText: TextView
+    private lateinit var notificationMethodSpinner: Spinner
     private lateinit var discordGuildSpinner: Spinner
     private lateinit var discordChannelSpinner: Spinner
     private lateinit var discordInviteButton: Button
@@ -238,11 +239,22 @@ class MainActivity : AppCompatActivity() {
         discordCard = card()
         discordCard.addView(sectionLabel("DISCORD SCAMMER ALERTS"))
         discordCard.addView(bodyText(
-            "Premium customers can connect Discord, choose one server they manage and select one channel for live scammer alerts.",
+            "Choose phone alerts, Discord alerts or both. Basic alerts cover your private list; Premium alerts also cover The Outcasts masterlist. Discord is optional.",
             13f
         ))
         discordStatusText = bodyText("Checking your account…", 13f)
         discordCard.addView(discordStatusText)
+
+        discordCard.addView(sectionLabel("SCAMMER ALERT METHOD"))
+        notificationMethodSpinner = Spinner(this)
+        val notificationOptions = listOf("Phone only", "Discord only", "Both phone and Discord")
+        val notificationAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, notificationOptions)
+        notificationAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        notificationMethodSpinner.adapter = notificationAdapter
+        discordCard.addView(notificationMethodSpinner, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(8) })
+        val saveNotificationButton = actionButton("SAVE ALERT PREFERENCE", Color.rgb(91, 65, 145), Color.WHITE)
+        saveNotificationButton.setOnClickListener { saveNotificationSettings() }
+        discordCard.addView(saveNotificationButton, buttonParams())
 
         val connectDiscordButton = actionButton("CONNECT DISCORD", Color.rgb(91, 65, 145), Color.WHITE)
         connectDiscordButton.setOnClickListener { startDiscordConnection() }
@@ -497,10 +509,9 @@ class MainActivity : AppCompatActivity() {
                         "Signed in • $plan subscription active"
                     else "Signed in • No active scanner package. Choose a plan on the customer portal to unlock scanning."
                     discordCard.visibility = if (active) android.view.View.VISIBLE else android.view.View.GONE
-                    if (active && plan == "PREMIUM") {
-                        discordStatusText.text = "Premium active • Discord alerts are available."
-                    } else if (active) {
-                        discordStatusText.text = "Discord scammer alerts are available on Premium only."
+                    if (active) {
+                        discordStatusText.text = "$plan active • Choose your alert method below. Connect Discord only if you want Discord alerts."
+                        loadNotificationSettings()
                     }
                 }
             } catch (e: Exception) {
@@ -577,6 +588,49 @@ class MainActivity : AppCompatActivity() {
             return Pair(code, if (payload.isNotBlank() && payload.trimStart().startsWith("{")) JSONObject(payload) else JSONObject())
         } finally {
             connection?.disconnect()
+        }
+    }
+
+    private fun loadNotificationSettings() {
+        networkExecutor.execute {
+            try {
+                val (code, result) = discordApiRequest("/api/customer/notification-settings")
+                if (code in 200..299) {
+                    val method = result.optString("notificationMethod", "phone")
+                    val index = when (method) { "discord" -> 1; "both" -> 2; else -> 0 }
+                    runOnUiThread { if (::notificationMethodSpinner.isInitialized) notificationMethodSpinner.setSelection(index) }
+                }
+            } catch (e: Exception) {
+                Log.w("OutcastsScanner", "Could not load notification preference: ${e.message}")
+            }
+        }
+    }
+
+    private fun saveNotificationSettings() {
+        val method = when (notificationMethodSpinner.selectedItemPosition) {
+            1 -> "discord"
+            2 -> "both"
+            else -> "phone"
+        }
+        discordStatusText.text = "Saving alert preference…"
+        networkExecutor.execute {
+            try {
+                val (code, result) = discordApiRequest(
+                    "/api/customer/notification-settings", "PUT",
+                    JSONObject().put("notificationMethod", method)
+                )
+                runOnUiThread {
+                    discordStatusText.text = if (code in 200..299 && result.optBoolean("saved")) {
+                        when (method) {
+                            "discord" -> "Saved. Alerts will be sent to your connected Discord channel only."
+                            "both" -> "Saved. Phone and connected Discord alerts are enabled."
+                            else -> "Saved. Phone notifications are enabled."
+                        }
+                    } else "Could not save alert preference: ${result.optString("error", "request_failed")}"
+                }
+            } catch (e: Exception) {
+                runOnUiThread { discordStatusText.text = "Could not save alert preference: ${e.message ?: "network error"}" }
+            }
         }
     }
 
