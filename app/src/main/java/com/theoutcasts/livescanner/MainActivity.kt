@@ -249,9 +249,10 @@ class MainActivity : AppCompatActivity() {
         discordCard.addView(sectionLabel("SCAMMER ALERT METHOD"))
         notificationMethodSpinner = Spinner(this)
         val notificationOptions = listOf("Phone only", "Discord only", "Both phone and Discord")
-        val notificationAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, notificationOptions)
-        notificationAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        notificationMethodSpinner.adapter = notificationAdapter
+        notificationMethodSpinner.background = rounded(
+            Color.rgb(43, 37, 59), Color.rgb(91, 76, 125), dp(12).toFloat()
+        )
+        notificationMethodSpinner.adapter = themedSpinnerAdapter(notificationOptions)
         discordCard.addView(notificationMethodSpinner, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(8) })
         val saveNotificationButton = actionButton("SAVE ALERT PREFERENCE", Color.rgb(91, 65, 145), Color.WHITE)
         saveNotificationButton.setOnClickListener { saveNotificationSettings() }
@@ -266,9 +267,17 @@ class MainActivity : AppCompatActivity() {
         discordCard.addView(loadServersButton, buttonParams())
 
         discordGuildSpinner = Spinner(this)
+        discordGuildSpinner.background = rounded(
+            Color.rgb(43, 37, 59), Color.rgb(91, 76, 125), dp(12).toFloat()
+        )
+        discordGuildSpinner.adapter = themedSpinnerAdapter(listOf("Authorise Discord and load servers"))
         discordCard.addView(discordGuildSpinner, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(12) })
 
         discordChannelSpinner = Spinner(this)
+        discordChannelSpinner.background = rounded(
+            Color.rgb(43, 37, 59), Color.rgb(91, 76, 125), dp(12).toFloat()
+        )
+        discordChannelSpinner.adapter = themedSpinnerAdapter(listOf("Select a server first"))
         discordCard.addView(discordChannelSpinner, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(8) })
 
         discordInviteButton = actionButton("ADD SCANNER BOT TO MY SERVER", Color.rgb(48, 43, 62), Color.WHITE)
@@ -698,9 +707,9 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     discordGuilds = found
                     updatingGuildSpinner = true
-                    val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, found.map { it.name }.ifEmpty { listOf("No available servers yet") })
-                    adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-                    discordGuildSpinner.adapter = adapter
+                    discordGuildSpinner.adapter = themedSpinnerAdapter(
+                        found.map { it.name }.ifEmpty { listOf("No available servers yet") }
+                    )
                     val savedIndex = found.indexOfFirst { it.id == savedDiscordGuildId }
                     if (savedIndex >= 0) discordGuildSpinner.setSelection(savedIndex)
                     selectedDiscordGuildId = null
@@ -750,9 +759,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 runOnUiThread {
                     discordChannels = found
-                    val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, found.map { it.name }.ifEmpty { listOf("No permitted text channels") })
-                    adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-                    discordChannelSpinner.adapter = adapter
+                    discordChannelSpinner.adapter = themedSpinnerAdapter(
+                        found.map { it.name }.ifEmpty { listOf("No permitted text channels") }
+                    )
                     val savedIndex = found.indexOfFirst { it.id == savedDiscordChannelId }
                     if (savedIndex >= 0) discordChannelSpinner.setSelection(savedIndex)
                     selectedDiscordChannelId = found.getOrNull(if (savedIndex >= 0) savedIndex else 0)?.id
@@ -841,6 +850,37 @@ class MainActivity : AppCompatActivity() {
             ) != PackageManager.PERMISSION_GRANTED
         ) {
             notificationPermissionRequest.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun themedSpinnerAdapter(items: List<String>): ArrayAdapter<String> {
+        return object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
+            override fun getView(position: Int, convertView: android.view.View?, parent: android.view.ViewGroup): android.view.View {
+                val view = super.getView(position, convertView, parent)
+                (view as? TextView)?.apply {
+                    setTextColor(Color.WHITE)
+                    textSize = 14f
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), 0, dp(38), 0)
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }
+                return view
+            }
+
+            override fun getDropDownView(position: Int, convertView: android.view.View?, parent: android.view.ViewGroup): android.view.View {
+                val view = super.getDropDownView(position, convertView, parent)
+                (view as? TextView)?.apply {
+                    setTextColor(Color.WHITE)
+                    textSize = 14f
+                    setPadding(dp(16), dp(13), dp(16), dp(13))
+                    setBackgroundColor(Color.rgb(43, 37, 59))
+                    maxLines = 2
+                }
+                return view
+            }
+        }.also {
+            it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
     }
 
