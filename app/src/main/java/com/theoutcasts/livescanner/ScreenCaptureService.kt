@@ -96,9 +96,13 @@ class ScreenCaptureService : Service() {
     // Capture one image when a purple player-profile panel appears.
     // Character movement and background animation do not trigger new captures.
     private val visualLock = Any()
-    private var profileCardVisible = false
+    private var profileCardCandidateSince = 0L
+    private var profileCardCandidateFrames = 0
+    private var profileCardCapturedForCurrentOpen = false
     @Volatile private var cardsCapturedCount = 0
     @Volatile private var tagsCheckedCount = 0
+    private val requiredStableCardFrames = 3
+    private val requiredStableCardMs = 280L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -133,7 +137,9 @@ class ScreenCaptureService : Service() {
                     cardsCapturedCount = 0
                     tagsCheckedCount = 0
                     synchronized(visualLock) {
-                        profileCardVisible = false
+                        profileCardCandidateSince = 0L
+                        profileCardCandidateFrames = 0
+                        profileCardCapturedForCurrentOpen = false
                     }
                     synchronized(pendingFrameLock) {
                         while (pendingFrames.isNotEmpty()) {
@@ -368,21 +374,25 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    // Detect the purple player-profile pop-up by its colour distribution.
-    // Sampling is independent of OCR, so unreadable tags can still be captured.
-    private fun hasPurpleProfilePanel(bitmap: Bitmap): Boolean {
-        if (bitmap.width < 20 || bitmap.height < 20) return false
+    // Detect the fully-open purple player profile panel using its location,
+    // colour density and coverage. A few consecutive qualifying frames are
+    // required so the fade-in animation is not saved as the final card.
+    private fun hasFullyOpenPurpleProfilePanel(bitmap: Bitmap): Boolean {
+        if (bitmap.width < 40 || bitmap.height < 40) return false
 
-        val columns = 40
-        val rows = 40
-        var purpleSamples = 0
-        var totalSamples = 0
-
-        // Ignore the outer edges where game scenery and HUD elements are common.
-        val left = (bitmap.width * 0.12f).toInt()
-        val right = (bitmap.width * 0.88f).toInt()
-        val top = (bitmap.height * 0.12f).toInt()
+        // The profile popup is centred in the cropped game pane. Restrict the
+        // scan to its expected central footprint, not the whole moving scene.
+        val left = (bitmap.width * 0.20f).toInt()
+        val right = (bitmap.width * 0.80f).toInt()
+        val top = (bitmap.height * 0.18f).toInt()
         val bottom = (bitmap.height * 0.92f).toInt()
+
+        val columns = 48
+        val rows = 48
+        var purpleSamples = 0
+        var strongPurpleSamples = 0
+        var totalSamples = 0
+        val quadrantCounts = IntArray(4)
 
         for (row in 0 until rows) {
             val y = (top + (row + 0.5f) * (bottom - top) / rows)
@@ -395,43 +405,95 @@ class ScreenCaptureService : Service() {
                 val green = Color.green(pixel)
                 val blue = Color.blue(pixel)
 
-                if (red >= 75 && blue >= 105 &&
-                    red > green * 1.12 && blue > green * 1.18 &&
-                    blue >= red * 0.82
-                ) {
+                // The fully open panel is a saturated violet/purple. The
+                // stronger test helps reject the pale, translucent fade state.
+                val isPurple = red >= 75 && blue >= 115 &&
+                    red > green * 1.20 && blue > green * 1.28 &&
+                    blue >= red * 0.90
+                val isStrongPurple = isPurple &&
+                    (blue - green) >= 45 &&
+                    (red - green) >= 28 &&
+                    blue >= 150
+
+                if (isPurple) {
                     purpleSamples++
+                    val quadrant = (if (row >= rows / 2) 2 else 0) +
+                        (if (column >= columns / 2) 1 else 0)
+                    quadrantCounts[quadrant]++
                 }
+                if (isStrongPurple) strongPurpleSamples++
                 totalSamples++
             }
         }
 
-        val ratio = purpleSamples.toFloat() / totalSamples.coerceAtLeast(1)
-        Log.d(TAG, "Purple profile-panel samples: $purpleSamples/$totalSamples ($ratio)")
-        return purpleSamples >= 42 && ratio >= 0.026f
+        val purpleRatio = purpleSamples.toFloat() / totalSamples.coerceAtLeast(1)
+        val strongRatio = strongPurpleSamples.toFloat() / totalSamples.coerceAtLeast(1)
+        val coveredQuadrants = quadrantCounts.count { it >= 45 }
+
+        Log.d(
+            TAG,
+            "Profile panel test: purple=$purpleSamples/$totalSamples " +
+                "(${String.format(Locale.US, "%.3f", purpleRatio)}), " +
+                "strong=$strongPurpleSamples " +
+                "(${String.format(Locale.US, "%.3f", strongRatio)}), " +
+                "quadrants=$coveredQuadrants"
+        )
+
+        // These deliberately require a broad, saturated purple region rather
+        // than a small purple patch during the opening/closing animation.
+        return purpleSamples >= 260 &&
+            purpleRatio >= 0.11f &&
+            strongPurpleSamples >= 150 &&
+            strongRatio >= 0.06f &&
+            coveredQuadrants >= 3
     }
 
     private fun queueVisualCardCaptureIfNew(bitmap: Bitmap) {
-        val panelVisible = try {
-            hasPurpleProfilePanel(bitmap)
+        val fullyOpen = try {
+            hasFullyOpenPurpleProfilePanel(bitmap)
         } catch (e: Exception) {
-            Log.w(TAG, "Could not inspect frame for a player profile panel", e)
+            Log.w(TAG, "Could not inspect frame for a fully-open player card", e)
             false
         }
 
+        val now = SystemClock.elapsedRealtime()
         val shouldSave = synchronized(visualLock) {
-            val appeared = panelVisible && !profileCardVisible
-            profileCardVisible = panelVisible
-            appeared
+            if (!fullyOpen) {
+                // Require the card to disappear before another card can be
+                // captured. This prevents repeated saves while it remains open.
+                profileCardCandidateSince = 0L
+                profileCardCandidateFrames = 0
+                profileCardCapturedForCurrentOpen = false
+                false
+            } else if (profileCardCapturedForCurrentOpen) {
+                false
+            } else {
+                if (profileCardCandidateFrames == 0) {
+                    profileCardCandidateSince = now
+                }
+                profileCardCandidateFrames++
+
+                val stableLongEnough = now - profileCardCandidateSince >= requiredStableCardMs
+                val enoughFrames = profileCardCandidateFrames >= requiredStableCardFrames
+
+                if (stableLongEnough && enoughFrames) {
+                    profileCardCapturedForCurrentOpen = true
+                    true
+                } else {
+                    false
+                }
+            }
         }
 
-        // Only the transition from no profile panel to profile panel triggers
-        // a save. Movement while the same panel is open cannot inflate the count.
         if (!shouldSave) return
 
         val copy = try {
             bitmap.copy(Bitmap.Config.ARGB_8888, false)
         } catch (e: Exception) {
-            Log.e(TAG, "Could not copy player card for background saving", e)
+            Log.e(TAG, "Could not copy fully-open player card for background saving", e)
+            synchronized(visualLock) {
+                profileCardCapturedForCurrentOpen = false
+            }
             return
         }
 
@@ -445,16 +507,26 @@ class ScreenCaptureService : Service() {
                             "Player cards captured: $cardsCapturedCount / $PARTY_TARGET. " +
                                 "Tags checked: $tagsCheckedCount / $PARTY_TARGET."
                         )
-                        Log.i(TAG, "Purple profile card saved. Total=$cardsCapturedCount")
+                        Log.i(TAG, "Fully-open profile card saved. Total=$cardsCapturedCount")
+                    } else {
+                        synchronized(visualLock) {
+                            profileCardCapturedForCurrentOpen = false
+                        }
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "Background player-card save failed", e)
+                    synchronized(visualLock) {
+                        profileCardCapturedForCurrentOpen = false
+                    }
                 } finally {
                     if (!copy.isRecycled) copy.recycle()
                 }
             }
         } catch (e: RejectedExecutionException) {
             if (!copy.isRecycled) copy.recycle()
+            synchronized(visualLock) {
+                profileCardCapturedForCurrentOpen = false
+            }
             Log.w(TAG, "Card capture executor is no longer accepting work", e)
         }
     }
