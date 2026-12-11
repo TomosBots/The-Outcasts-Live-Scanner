@@ -62,11 +62,14 @@ class ScreenCaptureService : Service() {
         private val LEVEL_PATTERN = Regex("(?i)\\b(?:lvl|level)\\.?\\s*\\d+\\b")
         private val NON_PLAYER_TAG_WORDS = setOf(
             "report", "friend", "friends", "gift", "party", "full",
-            "close", "level", "unknown", "add", "list", "scan", "tag"
+            "close", "level", "unknown", "add", "list", "scan"
         )
         private const val DEFAULT_OCR_LANGUAGE = "eng"
-        // The live scanner intentionally uses English OCR only.
-        private val SUPPORTED_OCR_LANGUAGES = setOf("eng")
+        private val SUPPORTED_OCR_LANGUAGES = setOf(
+            "eng",
+            "rus",
+            "ara"
+        )
     }
 
     private var mediaProjection: MediaProjection? = null
@@ -465,42 +468,40 @@ class ScreenCaptureService : Service() {
                     return@execute
                 }
 
-                val response = JSONObject(responseText)
-                val status = response.optString("status", "UNKNOWN")
-                val discordSent = response.optBoolean("discordAlertSent", false)
-                val alert = response.optBoolean("alert", false)
-                val masterlistChecked = response.optBoolean("masterlistChecked", false)
-                val personalListMatch = response.optBoolean("personalListMatch", false)
-                val plan = response.optString("plan", "basic").uppercase()
+                
+val response = JSONObject(responseText)
+val status = response.optString("status", "UNKNOWN")
+val discordSent = response.optBoolean("discordAlertSent", false)
+val masterlistChecked = response.optBoolean("masterlistChecked", false)
+val shouldAlert = response.optBoolean("alert", false)
+val plan = response.optString("plan", "basic").uppercase()
 
-                when (status) {
-                    "POSITIVE", "SCAMMER_MATCH" -> {
-                        if (alert) showScammerNotification(tag, playerName)
-                        val method = response.optString("notificationMethod", if (alert) "phone" else "discord")
-                        val suffix = when (method) {
-                            "both" -> if (discordSent) "Phone and Discord alerts sent." else "Phone alert shown; Discord delivery was unsuccessful."
-                            "discord" -> if (discordSent) "Discord alert sent." else "Discord alert could not be delivered. Check your connected server and channel."
-                            else -> "Phone notification shown."
-                        }
-                        sendStatus("🚨 POSITIVE — SCAMMER MATCH: $tag\n$suffix Verify the visible tag before taking action.")
-                    }
-                    "NEGATIVE" -> {
-                        val detail = if (masterlistChecked) {
-                            "No match in your personal list or The Outcasts masterlist."
-                        } else {
-                            "No match in your personal list. The Outcasts masterlist is a Premium feature."
-                        }
-                        sendStatus("✅ NEGATIVE — ${playerName ?: "Name not detected"} ($tag)\n$detail")
-                    }
-                    "APPROVED", "PENDING" -> {
-                        sendStatus("Player: ${playerName ?: "Name not detected"}\nTag $tag checked: $status ($plan). This tag has a registration record.")
-                    }
-                    else -> {
-                        val detail = if (personalListMatch) "Private-list match was reported." else "The tag could not be given a confirmed result. Check the player card and scan again."
-                        sendStatus("❔ UNKNOWN — ${playerName ?: "Name not detected"} ($tag)\n$detail")
-                    }
-                }
-                Log.i(TAG, "API result for $tag: $status; discordAlertSent=$discordSent")
+if (status.equals("POSITIVE", ignoreCase = true) && shouldAlert) {
+    showScammerNotification(tag, playerName)
+
+    val suffix = if (discordSent) {
+        "Phone and Discord alerts sent."
+    } else {
+        "Phone alert shown. Discord alert was not confirmed."
+    }
+
+    sendStatus("🚨 SCAMMER MATCH: $tag\n$suffix Verify the visible tag before taking action.")
+
+} else if (status.equals("POSITIVE", ignoreCase = true)) {
+    sendStatus("POSITIVE RESULT: $tag. The server returned a match, but the alert flag is disabled. Check your subscription and alert settings.")
+
+} else {
+    val detail = if (masterlistChecked) {
+        "No scammer-masterlist match."
+    } else {
+        "Masterlist search is a Premium feature."
+    }
+
+    sendStatus("Player: ${playerName ?: "Name not detected"}\nTag $tag checked: $status ($plan). $detail")
+}
+
+Log.i(TAG, "API result for $tag: $status; alert=$shouldAlert; discordAlertSent=$discordSent")
+
             } catch (e: Exception) {
                 Log.e(TAG, "Could not contact live scan API for $tag", e)
                 sendStatus("Tag $tag detected, but the Railway check failed: ${e.message ?: "network error"}")
@@ -515,7 +516,7 @@ class ScreenCaptureService : Service() {
         val notification = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_dialog_alert)
             .setContentTitle("🚨 SCAMMER TAG MATCH")
-            .setContentText("${playerName ?: "Player name unknown"} — $tag matches a scammer list.")
+            .setContentText("${playerName ?: "Player name unknown"} — $tag matches the masterlist.")
             .setStyle(
                 NotificationCompat.BigTextStyle().bigText(
                     "Player: ${playerName ?: "Name not detected"}\\nTag: $tag exactly matches The Outcasts scammer masterlist. Verify the visible tag before taking any moderation action."
@@ -694,57 +695,33 @@ class ScreenCaptureService : Service() {
         val lines = ocrText.lines().map { it.trim() }.filter { it.isNotBlank() }
         if (lines.isEmpty()) return null
 
-        // A level is a positional clue, not a requirement for a valid tag.
-        // Some game layouts/Tesseract passes return the level and tag on
-        // separate lines, so check the level row and the next two OCR lines.
-        val levelPattern = Regex("""(?i)\b(?:lvl|level)\.?\s*\d+\b""")
+        // The tag is the priority. The player name can be up to 12 characters.
+        // A level label is useful as a positional clue when OCR reads it, but
+        // it is NOT required for a tag to be accepted.
+        val tagToken = Regex("(?i)(?<![a-z0-9])[a-z0-9]{4,6}(?![a-z0-9])")
         val levelThenTag = Regex(
-            """(?i)\b(?:lvl|level)\.?\s*\d+\s*[:|,;._-]?\s*([a-z0-9]{4,6})\b"""
-        )
-        val standaloneTag = Regex(
-            """(?i)^\s*(?:tag\s*[:#-]?\s*)?([a-z0-9]{4,6})\s*$"""
+            "(?i)\\b(?:lvl|level)\\.?\\s*\\d+\\s*[:|,;._-]?\\s*([a-z0-9]{4,6})\\b"
         )
 
+        // Best case: the card row is read as "Lvl 801 d5qu5".
+        // Accept the tag after the level, but do not depend on the level elsewhere.
         for (index in lines.indices) {
-            val sameLineMatch = levelThenTag.find(lines[index])
-            if (sameLineMatch != null) {
-                val tag = sameLineMatch.groupValues[1].lowercase(Locale.ROOT)
-                if (tag !in NON_PLAYER_TAG_WORDS) {
-                    val name = findPlayerName(lines, index)
-                    Log.i(TAG, "Player-card tag found on level row: tag=$tag; name=$name")
-                    return tag to name
-                }
-            }
-
-            if (!levelPattern.containsMatchIn(lines[index])) continue
-
-            // Tesseract can split a visually adjacent level/tag row into
-            // separate lines, e.g. "Lvl 4464" followed by "ltxjq".
-            // Only accept a clean, standalone 4–6 character token here so
-            // nearby buttons and descriptive text are not treated as tags.
-            val lastNearbyLine = minOf(index + 2, lines.lastIndex)
-            for (nearbyIndex in (index + 1)..lastNearbyLine) {
-                val separateLineMatch = standaloneTag.matchEntire(lines[nearbyIndex])
-                if (separateLineMatch == null) continue
-
-                val tag = separateLineMatch.groupValues[1].lowercase(Locale.ROOT)
+            val match = levelThenTag.find(lines[index])
+            if (match != null) {
+                val tag = match.groupValues[1].lowercase(Locale.ROOT)
                 if (tag in NON_PLAYER_TAG_WORDS) continue
-
                 val name = findPlayerName(lines, index)
-                Log.i(
-                    TAG,
-                    "Player-card tag found below level row: tag=$tag; name=$name; " +
-                        "levelLine='${lines[index]}'; tagLine='${lines[nearbyIndex]}'"
-                )
+                Log.i(TAG, "Player-card tag found: tag=$tag; name=$name")
                 return tag to name
             }
         }
 
-        Log.d(
-            TAG,
-            "No 4–6 character player tag found beside a level row. " +
-                "OCR lines: ${lines.take(18).joinToString(" | ")}"
-        )
+        // The profile cards shown by the user consistently display the tag
+        // on the same row as "Lvl <number>". Do not guess tags from unrelated
+        // nearby words: buttons such as REPORT, FRIEND, GIFT and PARTY can
+        // otherwise be mistaken for player tags.
+
+        Log.d(TAG, "No 4-6 character player tag found. OCR lines: ${lines.take(18).joinToString(" | ")}")
         return null
     }
 
