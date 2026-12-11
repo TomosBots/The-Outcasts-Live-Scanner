@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -255,17 +256,34 @@ class ScreenCaptureService : Service() {
             null
         } ?: return
 
-        val bitmap = try {
-            cropGamePane(imageToBitmap(image))
+        val fullScreenBitmap = try {
+            imageToBitmap(image)
         } catch (e: Exception) {
-            Log.e(TAG, "Could not convert/crop screen image", e)
+            Log.e(TAG, "Could not convert screen image", e)
             null
         } finally {
             image.close()
         }
 
-        if (bitmap == null) {
+        if (fullScreenBitmap == null) {
             sendProgressStatus("A screen frame arrived, but it could not be converted.")
+            return
+        }
+
+        // Detect and save the player card against the FULL screen. The OCR crop
+        // remains unchanged below so the already-working tag recognition is preserved.
+        queueVisualCardCaptureIfNew(fullScreenBitmap)
+
+        val bitmap = try {
+            cropGamePane(fullScreenBitmap)
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not crop screen image for OCR", e)
+            if (!fullScreenBitmap.isRecycled) fullScreenBitmap.recycle()
+            null
+        }
+
+        if (bitmap == null) {
+            sendProgressStatus("A screen frame arrived, but it could not be cropped.")
             return
         }
 
@@ -274,7 +292,7 @@ class ScreenCaptureService : Service() {
             val sample = sampleBitmapPixels(bitmap)
             Log.i(
                 TAG,
-                "First profile-area frame=${bitmap.width}x${bitmap.height}; " +
+                "First OCR-area frame=${bitmap.width}x${bitmap.height}; " +
                     "brightness=${sample.first}; variation=${sample.second}"
             )
             sendProgressStatus(
@@ -282,10 +300,6 @@ class ScreenCaptureService : Service() {
                     "Waiting for a player card..."
             )
         }
-
-        // Save visually new cards before OCR. The capture executor receives its
-        // own bitmap copy, so OCR can continue and recycle its frame safely.
-        queueVisualCardCaptureIfNew(bitmap)
 
         synchronized(pendingFrameLock) {
             while (pendingFrames.size >= maxQueuedFrames) {
@@ -374,93 +388,103 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    // Detect the fully-open purple player profile panel using its location,
-    // colour density and coverage. A few consecutive qualifying frames are
-    // required so the fade-in animation is not saved as the final card.
-    private fun hasFullyOpenPurpleProfilePanel(bitmap: Bitmap): Boolean {
-        if (bitmap.width < 40 || bitmap.height < 40) return false
+    // Locate the large purple profile panel on the FULL screen. This avoids
+    // missing cards because the OCR crop is narrower/shorter than the popup.
+    private fun findFullyOpenPurpleProfileBounds(bitmap: Bitmap): Rect? {
+        if (bitmap.width < 100 || bitmap.height < 100) return null
 
-        // The profile popup is centred in the cropped game pane. Restrict the
-        // scan to its expected central footprint, not the whole moving scene.
-        val left = (bitmap.width * 0.20f).toInt()
-        val right = (bitmap.width * 0.80f).toInt()
-        val top = (bitmap.height * 0.18f).toInt()
-        val bottom = (bitmap.height * 0.92f).toInt()
+        val columns = 80
+        val rows = 80
+        val roiLeft = (bitmap.width * 0.08f).toInt()
+        val roiRight = (bitmap.width * 0.92f).toInt()
+        val roiTop = (bitmap.height * 0.08f).toInt()
+        val roiBottom = (bitmap.height * 0.96f).toInt()
 
-        val columns = 48
-        val rows = 48
-        var purpleSamples = 0
-        var strongPurpleSamples = 0
-        var totalSamples = 0
-        val quadrantCounts = IntArray(4)
+        var minColumn = columns
+        var maxColumn = -1
+        var minRow = rows
+        var maxRow = -1
+        var purpleCount = 0
 
         for (row in 0 until rows) {
-            val y = (top + (row + 0.5f) * (bottom - top) / rows)
+            val y = (roiTop + (row + 0.5f) * (roiBottom - roiTop) / rows)
                 .toInt().coerceIn(0, bitmap.height - 1)
             for (column in 0 until columns) {
-                val x = (left + (column + 0.5f) * (right - left) / columns)
+                val x = (roiLeft + (column + 0.5f) * (roiRight - roiLeft) / columns)
                     .toInt().coerceIn(0, bitmap.width - 1)
                 val pixel = bitmap.getPixel(x, y)
                 val red = Color.red(pixel)
                 val green = Color.green(pixel)
                 val blue = Color.blue(pixel)
 
-                // The fully open panel is a saturated violet/purple. The
-                // stronger test helps reject the pale, translucent fade state.
-                val isPurple = red >= 75 && blue >= 115 &&
+                // Purple card fill; the stronger saturation threshold rejects
+                // most of the pale translucent fade animation.
+                val purple = red >= 75 && blue >= 115 &&
                     red > green * 1.20 && blue > green * 1.28 &&
-                    blue >= red * 0.90
-                val isStrongPurple = isPurple &&
-                    (blue - green) >= 45 &&
-                    (red - green) >= 28 &&
-                    blue >= 150
+                    blue >= red * 0.90 && (blue - green) >= 35
 
-                if (isPurple) {
-                    purpleSamples++
-                    val quadrant = (if (row >= rows / 2) 2 else 0) +
-                        (if (column >= columns / 2) 1 else 0)
-                    quadrantCounts[quadrant]++
+                if (purple) {
+                    purpleCount++
+                    minColumn = minOf(minColumn, column)
+                    maxColumn = maxOf(maxColumn, column)
+                    minRow = minOf(minRow, row)
+                    maxRow = maxOf(maxRow, row)
                 }
-                if (isStrongPurple) strongPurpleSamples++
-                totalSamples++
             }
         }
 
-        val purpleRatio = purpleSamples.toFloat() / totalSamples.coerceAtLeast(1)
-        val strongRatio = strongPurpleSamples.toFloat() / totalSamples.coerceAtLeast(1)
-        val coveredQuadrants = quadrantCounts.count { it >= 45 }
+        if (maxColumn < minColumn || maxRow < minRow) return null
+
+        val boxWidth = maxColumn - minColumn + 1
+        val boxHeight = maxRow - minRow + 1
+        val boxArea = boxWidth * boxHeight
+        val density = purpleCount.toFloat() / boxArea.coerceAtLeast(1)
+
+        val widthRatio = boxWidth.toFloat() / columns
+        val heightRatio = boxHeight.toFloat() / rows
 
         Log.d(
             TAG,
-            "Profile panel test: purple=$purpleSamples/$totalSamples " +
-                "(${String.format(Locale.US, "%.3f", purpleRatio)}), " +
-                "strong=$strongPurpleSamples " +
-                "(${String.format(Locale.US, "%.3f", strongRatio)}), " +
-                "quadrants=$coveredQuadrants"
+            "Full-screen card bounds: purple=$purpleCount, density=$density, " +
+                "widthRatio=$widthRatio, heightRatio=$heightRatio"
         )
 
-        // These deliberately require a broad, saturated purple region rather
-        // than a small purple patch during the opening/closing animation.
-        return purpleSamples >= 260 &&
-            purpleRatio >= 0.11f &&
-            strongPurpleSamples >= 150 &&
-            strongRatio >= 0.06f &&
-            coveredQuadrants >= 3
+        // The reference card is a large central rectangle, not a small HUD icon.
+        if (purpleCount < 260 || density < 0.24f ||
+            widthRatio < 0.30f || heightRatio < 0.20f
+        ) {
+            return null
+        }
+
+        val cellWidth = (roiRight - roiLeft).toFloat() / columns
+        val cellHeight = (roiBottom - roiTop).toFloat() / rows
+        val left = (roiLeft + minColumn * cellWidth).toInt()
+        val top = (roiTop + minRow * cellHeight).toInt()
+        val right = (roiLeft + (maxColumn + 1) * cellWidth).toInt()
+        val bottom = (roiTop + (maxRow + 1) * cellHeight).toInt()
+
+        // Include a small margin around the purple panel.
+        val marginX = (right - left) * 0.035f
+        val marginY = (bottom - top) * 0.035f
+        return Rect(
+            (left - marginX).toInt().coerceAtLeast(0),
+            (top - marginY).toInt().coerceAtLeast(0),
+            (right + marginX).toInt().coerceAtMost(bitmap.width),
+            (bottom + marginY).toInt().coerceAtMost(bitmap.height)
+        )
     }
 
     private fun queueVisualCardCaptureIfNew(bitmap: Bitmap) {
-        val fullyOpen = try {
-            hasFullyOpenPurpleProfilePanel(bitmap)
+        val cardBounds = try {
+            findFullyOpenPurpleProfileBounds(bitmap)
         } catch (e: Exception) {
-            Log.w(TAG, "Could not inspect frame for a fully-open player card", e)
-            false
+            Log.w(TAG, "Could not inspect full screen for a player profile card", e)
+            null
         }
 
         val now = SystemClock.elapsedRealtime()
         val shouldSave = synchronized(visualLock) {
-            if (!fullyOpen) {
-                // Require the card to disappear before another card can be
-                // captured. This prevents repeated saves while it remains open.
+            if (cardBounds == null) {
                 profileCardCandidateSince = 0L
                 profileCardCandidateFrames = 0
                 profileCardCapturedForCurrentOpen = false
@@ -475,7 +499,6 @@ class ScreenCaptureService : Service() {
 
                 val stableLongEnough = now - profileCardCandidateSince >= requiredStableCardMs
                 val enoughFrames = profileCardCandidateFrames >= requiredStableCardFrames
-
                 if (stableLongEnough && enoughFrames) {
                     profileCardCapturedForCurrentOpen = true
                     true
@@ -485,12 +508,18 @@ class ScreenCaptureService : Service() {
             }
         }
 
-        if (!shouldSave) return
+        if (!shouldSave || cardBounds == null) return
 
         val copy = try {
-            bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            Bitmap.createBitmap(
+                bitmap,
+                cardBounds.left,
+                cardBounds.top,
+                cardBounds.width().coerceAtLeast(1),
+                cardBounds.height().coerceAtLeast(1)
+            )
         } catch (e: Exception) {
-            Log.e(TAG, "Could not copy fully-open player card for background saving", e)
+            Log.e(TAG, "Could not crop fully-open player card for saving", e)
             synchronized(visualLock) {
                 profileCardCapturedForCurrentOpen = false
             }
@@ -507,7 +536,7 @@ class ScreenCaptureService : Service() {
                             "Player cards captured: $cardsCapturedCount / $PARTY_TARGET. " +
                                 "Tags checked: $tagsCheckedCount / $PARTY_TARGET."
                         )
-                        Log.i(TAG, "Fully-open profile card saved. Total=$cardsCapturedCount")
+                        Log.i(TAG, "Fully-open player card saved. Total=$cardsCapturedCount")
                     } else {
                         synchronized(visualLock) {
                             profileCardCapturedForCurrentOpen = false
