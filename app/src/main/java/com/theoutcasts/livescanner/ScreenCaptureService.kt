@@ -93,17 +93,12 @@ class ScreenCaptureService : Service() {
     private var lastCandidateSeenAt = 0L
     private val submittedTags = mutableSetOf<String>()
 
-    // Visual card capture is independent of OCR. A changing card can therefore
-    // be saved even when Tesseract cannot read its name or tag.
+    // Capture one image when a purple player-profile panel appears.
+    // Character movement and background animation do not trigger new captures.
     private val visualLock = Any()
-    private var previousVisualHash: Long? = null
-    private var lastVisualCaptureAt = 0L
-    private val recentVisualHashes = ArrayDeque<Pair<Long, Long>>()
+    private var profileCardVisible = false
     @Volatile private var cardsCapturedCount = 0
     @Volatile private var tagsCheckedCount = 0
-    private val visualCaptureCooldownMs = 350L
-    private val visualDuplicateWindowMs = 60_000L
-    private val visualDifferenceThreshold = 10
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -138,9 +133,7 @@ class ScreenCaptureService : Service() {
                     cardsCapturedCount = 0
                     tagsCheckedCount = 0
                     synchronized(visualLock) {
-                        previousVisualHash = null
-                        lastVisualCaptureAt = 0L
-                        recentVisualHashes.clear()
+                        profileCardVisible = false
                     }
                     synchronized(pendingFrameLock) {
                         while (pendingFrames.isNotEmpty()) {
@@ -375,97 +368,87 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    // 8x8 average-hash fingerprint. It is intentionally independent of OCR.
-    private fun visualFingerprint(bitmap: Bitmap): Long {
-        val grid = 8
-        val values = IntArray(grid * grid)
-        var total = 0L
-        for (row in 0 until grid) {
-            for (column in 0 until grid) {
-                val x = (((column + 0.5f) * bitmap.width) / grid)
+    // Detect the purple player-profile pop-up by its colour distribution.
+    // Sampling is independent of OCR, so unreadable tags can still be captured.
+    private fun hasPurpleProfilePanel(bitmap: Bitmap): Boolean {
+        if (bitmap.width < 20 || bitmap.height < 20) return false
+
+        val columns = 40
+        val rows = 40
+        var purpleSamples = 0
+        var totalSamples = 0
+
+        // Ignore the outer edges where game scenery and HUD elements are common.
+        val left = (bitmap.width * 0.12f).toInt()
+        val right = (bitmap.width * 0.88f).toInt()
+        val top = (bitmap.height * 0.12f).toInt()
+        val bottom = (bitmap.height * 0.92f).toInt()
+
+        for (row in 0 until rows) {
+            val y = (top + (row + 0.5f) * (bottom - top) / rows)
+                .toInt().coerceIn(0, bitmap.height - 1)
+            for (column in 0 until columns) {
+                val x = (left + (column + 0.5f) * (right - left) / columns)
                     .toInt().coerceIn(0, bitmap.width - 1)
-                val y = (((row + 0.5f) * bitmap.height) / grid)
-                    .toInt().coerceIn(0, bitmap.height - 1)
                 val pixel = bitmap.getPixel(x, y)
-                val grey = (
-                    0.299 * Color.red(pixel) +
-                        0.587 * Color.green(pixel) +
-                        0.114 * Color.blue(pixel)
-                    ).toInt()
-                values[row * grid + column] = grey
-                total += grey
+                val red = Color.red(pixel)
+                val green = Color.green(pixel)
+                val blue = Color.blue(pixel)
+
+                if (red >= 75 && blue >= 105 &&
+                    red > green * 1.12 && blue > green * 1.18 &&
+                    blue >= red * 0.82
+                ) {
+                    purpleSamples++
+                }
+                totalSamples++
             }
         }
-        val average = (total / values.size).toInt()
-        var hash = 0L
-        for (index in values.indices) {
-            if (values[index] >= average) hash = hash or (1L shl index)
-        }
-        return hash
+
+        val ratio = purpleSamples.toFloat() / totalSamples.coerceAtLeast(1)
+        Log.d(TAG, "Purple profile-panel samples: $purpleSamples/$totalSamples ($ratio)")
+        return purpleSamples >= 42 && ratio >= 0.026f
     }
 
-    private fun hashDistance(first: Long, second: Long): Int =
-        java.lang.Long.bitCount(first xor second)
-
     private fun queueVisualCardCaptureIfNew(bitmap: Bitmap) {
-        val sample = sampleBitmapPixels(bitmap)
-        if (sample.first < 8 || sample.second < 8) return
-
-        val hash = try {
-            visualFingerprint(bitmap)
+        val panelVisible = try {
+            hasPurpleProfilePanel(bitmap)
         } catch (e: Exception) {
-            Log.w(TAG, "Could not fingerprint captured frame", e)
-            return
+            Log.w(TAG, "Could not inspect frame for a player profile panel", e)
+            false
         }
 
-        val now = SystemClock.elapsedRealtime()
         val shouldSave = synchronized(visualLock) {
-            while (recentVisualHashes.isNotEmpty() &&
-                now - recentVisualHashes.peekFirst().second > visualDuplicateWindowMs
-            ) {
-                recentVisualHashes.removeFirst()
-            }
-
-            val previous = previousVisualHash
-            val changed = previous == null ||
-                hashDistance(previous, hash) >= visualDifferenceThreshold
-            val cooldownPassed = now - lastVisualCaptureAt >= visualCaptureCooldownMs
-            val seenRecently = recentVisualHashes.any { (knownHash, _) ->
-                hashDistance(knownHash, hash) < visualDifferenceThreshold
-            }
-
-            if (!changed || !cooldownPassed || seenRecently) {
-                previousVisualHash = hash
-                false
-            } else {
-                previousVisualHash = hash
-                lastVisualCaptureAt = now
-                recentVisualHashes.addLast(hash to now)
-                while (recentVisualHashes.size > 40) recentVisualHashes.removeFirst()
-                true
-            }
+            val appeared = panelVisible && !profileCardVisible
+            profileCardVisible = panelVisible
+            appeared
         }
 
+        // Only the transition from no profile panel to profile panel triggers
+        // a save. Movement while the same panel is open cannot inflate the count.
         if (!shouldSave) return
 
         val copy = try {
             bitmap.copy(Bitmap.Config.ARGB_8888, false)
         } catch (e: Exception) {
-            Log.e(TAG, "Could not copy visual card for background saving", e)
+            Log.e(TAG, "Could not copy player card for background saving", e)
             return
         }
 
         try {
             cardCaptureExecutor.execute {
                 try {
-                    val saved = saveCaptureToGallery(copy, "card")
+                    val saved = saveCaptureToGallery(copy, "player_card")
                     if (saved) {
                         cardsCapturedCount++
-                        sendProgressStatus("Player cards captured: $cardsCapturedCount / $PARTY_TARGET. Tags checked: $tagsCheckedCount / $PARTY_TARGET.")
-                        Log.i(TAG, "Visual card capture saved. Total=$cardsCapturedCount")
+                        sendProgressStatus(
+                            "Player cards captured: $cardsCapturedCount / $PARTY_TARGET. " +
+                                "Tags checked: $tagsCheckedCount / $PARTY_TARGET."
+                        )
+                        Log.i(TAG, "Purple profile card saved. Total=$cardsCapturedCount")
                     }
                 } catch (e: Exception) {
-                    Log.e(TAG, "Background card save failed", e)
+                    Log.e(TAG, "Background player-card save failed", e)
                 } finally {
                     if (!copy.isRecycled) copy.recycle()
                 }
