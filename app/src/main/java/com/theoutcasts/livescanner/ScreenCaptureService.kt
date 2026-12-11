@@ -340,47 +340,62 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    @Synchronized
-    private fun recordCandidate(tag: String, playerName: String?, profileFrame: Bitmap) {
-        val now = SystemClock.elapsedRealtime()
-        val isNewCandidate = candidateTag != tag || now - lastCandidateSeenAt > 5000L
+    
+@Synchronized
+private fun recordCandidate(tag: String, playerName: String?, profileFrame: Bitmap) {
+    val now = SystemClock.elapsedRealtime()
+    val isNewCandidate = candidateTag != tag || now - lastCandidateSeenAt > 5000L
 
-        if (isNewCandidate) {
-            candidateTag = tag
-            candidateName = playerName
-            candidateCount = 1
-        } else {
-            candidateCount++
-            if (!playerName.isNullOrBlank()) candidateName = playerName
-        }
-        lastCandidateSeenAt = now
+    if (isNewCandidate) {
+        candidateTag = tag
+        candidateName = playerName
+        candidateCount = 1
+    } else {
+        candidateCount++
+        if (!playerName.isNullOrBlank()) candidateName = playerName
+    }
 
-        Log.d(TAG, "Candidate $tag seen $candidateCount time(s)")
-        if (candidateCount < 2) {
-            sendStatus("Possible player tag: $tag (${candidateCount}/2 confirmations). Keep the profile open.")
-        }
-        if (candidateCount >= 2) {
-            // Save after the same tag has been read in two frames.
-            // This balances transition filtering with catching short-lived cards. The set ensures
-            // that each unique tag is saved only once during this scan session.
-            val shouldSave = synchronized(gallerySavedTags) {
+    lastCandidateSeenAt = now
+
+    Log.d(TAG, "Candidate $tag seen $candidateCount time(s)")
+
+    // Save the first recognised card immediately.
+    // Only mark it as saved after MediaStore confirms success.
+    val alreadySaved = synchronized(gallerySavedTags) {
+        gallerySavedTags.contains(tag)
+    }
+
+    if (!alreadySaved) {
+        val saved = saveCaptureToGallery(profileFrame, "player_${tag}")
+
+        if (saved) {
+            synchronized(gallerySavedTags) {
                 gallerySavedTags.add(tag)
             }
-            if (shouldSave) {
-                val saved = saveCaptureToGallery(profileFrame, "player_${tag}")
-                if (saved) {
-                    sendStatus("Clear player card captured: $tag. Checking your subscription features...")
-                }
-            }
-
-            if (tag != lastReportedTag) {
-                lastReportedTag = tag
-                Log.i(TAG, "Stable player tag detected: $tag")
-                sendStatus("Player tag detected: $tag\nChecking your subscription features...")
-                val displayName = candidateName?.takeIf { it.isNotBlank() }
-                submitTagToApi(tag, displayName)
-            }
+            sendStatus("Player card screenshot saved: $tag")
+            Log.i(TAG, "Gallery capture saved for $tag")
+        } else {
+            sendStatus("Could not save player card $tag. Will retry on the next frame.")
+            Log.e(TAG, "Gallery capture failed for $tag; retry enabled")
         }
+    }
+
+    // Require two confirmations before checking the tag against scammer lists.
+    if (candidateCount < 2) {
+        sendStatus("Possible player tag: $tag (${candidateCount}/2 confirmations).")
+        return
+    }
+
+    if (tag != lastReportedTag) {
+        lastReportedTag = tag
+        Log.i(TAG, "Stable player tag detected: $tag")
+
+        sendStatus("Player tag detected: $tag\nChecking your subscription features...")
+
+        val displayName = candidateName?.takeIf { it.isNotBlank() }
+        submitTagToApi(tag, displayName)
+        }
+      }
     }
 
     private fun reportOcrNoMatch(recognisedText: String) {
