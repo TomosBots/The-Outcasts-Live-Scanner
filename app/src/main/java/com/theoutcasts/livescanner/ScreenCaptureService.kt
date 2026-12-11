@@ -468,40 +468,25 @@ class ScreenCaptureService : Service() {
                     return@execute
                 }
 
-                
-val response = JSONObject(responseText)
-val status = response.optString("status", "UNKNOWN")
-val discordSent = response.optBoolean("discordAlertSent", false)
-val masterlistChecked = response.optBoolean("masterlistChecked", false)
-val shouldAlert = response.optBoolean("alert", false)
-val plan = response.optString("plan", "basic").uppercase()
+                val response = JSONObject(responseText)
+                val status = response.optString("status", "UNKNOWN")
+                val discordSent = response.optBoolean("discordAlertSent", false)
+                val masterlistChecked = response.optBoolean("masterlistChecked", false)
+                val plan = response.optString("plan", "basic").uppercase()
 
-if (status.equals("POSITIVE", ignoreCase = true) && shouldAlert) {
-    showScammerNotification(tag, playerName)
-
-    val suffix = if (discordSent) {
-        "Phone and Discord alerts sent."
-    } else {
-        "Phone alert shown. Discord alert was not confirmed."
-    }
-
-    sendStatus("🚨 SCAMMER MATCH: $tag\n$suffix Verify the visible tag before taking action.")
-
-} else if (status.equals("POSITIVE", ignoreCase = true)) {
-    sendStatus("POSITIVE RESULT: $tag. The server returned a match, but the alert flag is disabled. Check your subscription and alert settings.")
-
-} else {
-    val detail = if (masterlistChecked) {
-        "No scammer-masterlist match."
-    } else {
-        "Masterlist search is a Premium feature."
-    }
-
-    sendStatus("Player: ${playerName ?: "Name not detected"}\nTag $tag checked: $status ($plan). $detail")
-}
-
-Log.i(TAG, "API result for $tag: $status; alert=$shouldAlert; discordAlertSent=$discordSent")
-
+                if (status == "SCAMMER_MATCH") {
+                    showScammerNotification(tag, playerName)
+                    val suffix = if (discordSent) "Discord alert sent." else "Phone alert shown; Discord alert may not have sent."
+                    sendStatus("🚨 SCAMMER MATCH: $tag\n$suffix Verify the visible tag before taking action.")
+                } else {
+                    val detail = if (masterlistChecked) {
+                        "No scammer-masterlist match."
+                    } else {
+                        "Masterlist search is a Premium feature."
+                    }
+                    sendStatus("Player: ${playerName ?: "Name not detected"}\nTag $tag checked: $status ($plan). $detail")
+                }
+                Log.i(TAG, "API result for $tag: $status; discordAlertSent=$discordSent")
             } catch (e: Exception) {
                 Log.e(TAG, "Could not contact live scan API for $tag", e)
                 sendStatus("Tag $tag detected, but the Railway check failed: ${e.message ?: "network error"}")
